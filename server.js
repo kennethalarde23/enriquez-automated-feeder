@@ -390,7 +390,7 @@ app.post('/api/auth/register', async (req, res) => {
     if (!firebaseReady || !db) return res.status(503).json({ error: 'Configure Firebase Admin SDK and Realtime Database before creating accounts.' });
     if (!process.env.FIREBASE_WEB_API_KEY) return res.status(503).json({ error: 'Set FIREBASE_WEB_API_KEY in the server .env file.' });
     const { email, password } = req.body || {};
-    const role = normalizeRole(req.body?.role);
+    const role = normalizeRole(req.body?.role ?? 'Farm Worker');
     if (!email || !password || String(password).length < 10 || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9\s]/.test(password)) return res.status(400).json({ error: 'Password must contain at least 10 characters, one uppercase letter, one number, and one special character.' });
     if (!role) return res.status(400).json({ error: 'Choose Farm Owner, Farm Worker, or Admin when creating the account.' });
     if (role !== 'Farm Worker') return res.status(403).json({error:'New accounts are created as Farm Worker. An administrator must assign elevated roles.'});
@@ -1213,6 +1213,54 @@ app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (_req, res) =>
       error: 'Could not load PIR activity'
     });
   }
+});
+
+// Account APIs restored to match public/js/app.js.
+app.get('/api/admin/users', ...protectedApi, adminOnly, async (req,res) => {
+  try {
+    const page = await admin.auth().listUsers(50, typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined);
+    const users = await Promise.all(page.users.map(async u => {
+      const stored = (await db.ref('userRoles').child(u.uid).get()).val();
+      return {uid:u.uid,email:u.email || '',disabled:u.disabled,role:stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored) || 'Farm Worker'};
+    }));
+    res.json({users,nextPageToken:page.pageToken || null});
+  } catch(e) { console.error('[USERS]',e.code); res.status(500).json({error:'Could not load registered accounts.'}); }
+});
+app.put('/api/admin/users/:uid/role', ...protectedApi, adminOnly, async (req,res) => {
+  try {
+    const uid=req.params.uid, role=normalizeRole(req.body?.role);
+    if (!role || !/^[^.#$\[\]/\x00-\x1f\x7f]{1,128}$/.test(uid)) return res.status(400).json({error:'Invalid account or role.'});
+    if(uid===req.user.uid) return res.status(403).json({error:'Your Admin account is protected.'});
+    const user=await admin.auth().getUser(uid);
+    if(user.disabled) return res.status(403).json({error:'Disabled accounts cannot be assigned roles.'});
+    const result=await db.ref('userRoles').child(uid).transaction(old => ['Admin','Farm Owner/Admin'].includes(old) ? undefined : role);
+    if(!result.committed) return res.status(403).json({error:'Existing Admin accounts are protected.'});
+    try { await writeActivity(req,'Changed user role','User management',{uid,role}); } catch(e) { console.error('[AUDIT]',e.code); }
+    res.json({message:'Account role saved successfully.'});
+  } catch(e) { console.error('[ROLE]',e.code); res.status(500).json({error:'Could not save account role.'}); }
+});
+// Permanent deletion intentionally blocked until coordinated schedule/command cleanup is reviewed.
+app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, (_req,res) => {
+  res.status(409).json({error:'Account deletion is temporarily disabled pending safe feeding-schedule cleanup.'});
+});
+app.get('/api/account/email-verification', ...protectedApi, async (req,res) => {
+  try { const user=await admin.auth().getUser(req.user.uid); res.set('Cache-Control','no-store'); res.json({verified:user.emailVerified}); }
+  catch(e) { res.status(500).json({error:'Could not check email verification.'}); }
+});
+app.post('/api/account/email-verification', ...protectedApi, async (req,res) => {
+  try {
+    const user=await admin.auth().getUser(req.user.uid);
+    if(user.emailVerified) return res.json({verified:true,message:'Your email is already verified.'});
+    if(!user.email || typeof req.body?.password !== 'string' || !req.body.password) return res.status(400).json({error:'Enter your current password.'});
+    const key=process.env.FIREBASE_WEB_API_KEY;
+    if(!key) return res.status(503).json({error:'Firebase Web API key is not configured.'});
+    const call=async (method,body)=>{const r=await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:${method}?key=${encodeURIComponent(key)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); return {ok:r.ok,data:await r.json()};};
+    const auth=await call('signInWithPassword',{email:user.email,password:req.body.password,returnSecureToken:true});
+    if(!auth.ok || auth.data.localId!==req.user.uid || !auth.data.idToken) return res.status(400).json({error:'Could not verify your current password. Check your credentials and try again.'});
+    const sent=await call('sendOobCode',{requestType:'VERIFY_EMAIL',idToken:auth.data.idToken});
+    if(!sent.ok) return res.status(400).json({error:'Could not send verification email. Try again later.'});
+    res.json({verified:false,message:'Verification email sent. Check your inbox and spam folder, then click Check status.'});
+  } catch(e) { console.error('[EMAIL VERIFY]',e.code); res.status(500).json({error:'Could not send verification email.'}); }
 });
 
 app.use(express.static(path.join(__dirname, 'public')));
