@@ -1,10 +1,10 @@
 const crypto = require('crypto');
-module.exports = function start(admin, db, paths, liveDeviceStatus) {
+function start(admin, db, paths, liveDeviceStatus, directOnly = false) {
   const hash = s => crypto.createHash('sha256').update(s).digest('hex');
   async function send(key, title, body, type) {
     const claim = db.ref('pushDispatch/'+hash(key));
     const result = await claim.transaction(old => old === null ? {at:Date.now()} : undefined);
-    if (!result.committed) { console.log('[PUSH] Already processed:', key); return; }
+    if (!result.committed) { console.log('[PUSH] Already processed:', key); return {duplicate:true}; }
     const devices = await db.ref('notificationDevices').get();
     const targets = new Map();
     const users = [];
@@ -25,9 +25,11 @@ module.exports = function start(admin, db, paths, liveDeviceStatus) {
     const tokens=[...targets.keys()];
     console.log('[PUSH] Registered enabled target count:', tokens.length);
     if (!tokens.length) console.warn('[PUSH] No eligible Android devices found.');
+    let accepted=0, failed=0;
     for(let i=0;i<tokens.length;i+=500){
       const batch=tokens.slice(i,i+500);
       const response=await admin.messaging().sendEachForMulticast({tokens:batch,notification:{title:String(title).slice(0,120),body:String(body).slice(0,350)},...(type === 'unknown' ? {data:{type:'unknown',title:String(title).slice(0,120),message:String(body).slice(0,350)}} : {}),android:{priority:'high',notification:{channelId:'farm_alerts',sound:'default',tag:hash(key)}}});
+      accepted += response.successCount; failed += response.failureCount;
       console.log('[PUSH] FCM results:', response.successCount, 'accepted,', response.failureCount, 'failed');
       await Promise.all(response.responses.map((r,j)=>{
         if(r.success)return;
@@ -37,7 +39,9 @@ module.exports = function start(admin, db, paths, liveDeviceStatus) {
       }));
     }
     console.log('Push event processed:',key,'devices:',tokens.length);
+    return {accepted, failed, targets:tokens.length};
   }
+  if (directOnly) return send;
   const safe=(...args)=>send(...args).catch(e=>console.error('Push dispatch:',e.message));
   const started=Date.now();
   console.log('[PUSH] Service started:', new Date(started).toISOString());
@@ -62,3 +66,6 @@ module.exports = function start(admin, db, paths, liveDeviceStatus) {
   async function check(){if(checking)return;checking=true;try{const d=(await db.ref(paths.device).get()).val();if(!d)return;const state=liveDeviceStatus(d);const next=state.online===true;if(online!==null&&online!==next)safe('device:'+String(d.lastSeen)+':'+next,next?'Feeder reconnected':'Feeder offline',next?'Device is online again.':'Check the feeder connection.');online=next;}catch(e){console.error('Device push check:',e.message);}finally{checking=false;}}
   check();setInterval(check,15000);
 };
+
+module.exports = start;
+module.exports.createSender = (admin, db) => start(admin, db, null, null, true);
