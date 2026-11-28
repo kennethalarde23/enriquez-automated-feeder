@@ -11,6 +11,7 @@ app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '100kb' }));
 app.use(morgan('dev'));
+app.use('/api/device', (_req,res,next)=>{res.set('Cache-Control','no-store');next();});
 let firebaseReady = false;
 let db = null;
 try {
@@ -37,20 +38,6 @@ const paths = {
   audit: process.env.DB_ACTIVITY_LOG_PATH || 'activityLog',
   deviceConfig: process.env.DB_DEVICE_CONFIG_PATH || 'deviceConfig'
 };
-
-const pushSender = firebaseReady ? require('./push-notifications').createSender(admin, db) : null;
-async function directPush(key, title, message, type) {
-  if (!pushSender) return {error:'Push service unavailable'};
-  try { return await pushSender(key,title,message,type); }
-  catch (err) { console.error('[PUSH] Direct dispatch failed:',err.message); return {error:'Push dispatch failed; check server logs'}; }
-}
-async function pushSavedUpdates(updates) {
-  for (const [key,d] of Object.entries(updates)) {
-    if (key.startsWith(paths.anomalies+'/')) await directPush('anomaly:'+key.slice(paths.anomalies.length+1),d.title||'Feeding anomaly',d.message||d.description||d.rule||'Check System Alerts.');
-    if (key.startsWith(paths.records+'/') && d.kind==='feeding_complete') await directPush('feeding:'+key.slice(paths.records.length+1),d.endReason==='target_reached'?'Feeding completed':'Feeding stopped',`Hog ${d.hog || '?'}: ${d.endReason || 'Check feeding status'}`);
-  }
-}
-
 function requireFirebase(req, res, next) {
   if (!firebaseReady || !db) return res.status(503).json({ error: 'Firebase is not configured. Set the server environment variables first.' });
   next();
@@ -122,8 +109,8 @@ async function requireAdmin(req, res, next) {
 }
 // Server-enforced RBAC: never trust role values supplied by the browser.
 const ROLE_PERMISSIONS = Object.freeze({
-  Admin: new Set(['dashboard','anomaly','schedules','records','alerts','device-settings','settings']),
-  'Farm Owner': new Set(['dashboard','anomaly','schedules','records','alerts','settings']),
+  Admin: new Set(['dashboard','anomaly','schedules','records','device','alerts','device-settings','settings']),
+  'Farm Owner': new Set(['dashboard','anomaly','schedules','records','device','alerts','settings']),
   'Farm Worker': new Set(['dashboard','schedules','alerts','settings'])
 });
 function allowRoles(...allowed) {
@@ -226,7 +213,7 @@ app.post('/api/device/sync', requireFirebase, async (req, res) => {
         if (!Number.isInteger(hog) || hog < 1 || hog > 3) return res.status(400).json({ error: 'RBAD events require hog 1, 2, or 3.' });
         if (typeof event.targetGrams !== 'number' || !Number.isFinite(event.targetGrams) || event.targetGrams <= 0 || event.targetGrams > 100000) return res.status(400).json({ error: 'RBAD requires a valid targetGrams number.' });
         if (typeof event.amountGrams !== 'number' || !Number.isFinite(event.amountGrams) || event.amountGrams < 0 || event.amountGrams > 100000) return res.status(400).json({ error: 'RBAD requires a valid amountGrams number.' });
-        if (kind === 'feeding_complete' && !['target_reached','timeout','sensor_fault','cancelled','manual_stop'].includes(event.endReason)) {
+        if (kind === 'feeding_complete' && !['target_reached','timeout','sensor_fault','cancelled','manual_stop','discharge_unverified'].includes(event.endReason)) {
           // Firmware v2 reports a descriptive success note rather than a canonical reason.
           if (typeof event.endReason === 'string' && /target reached/i.test(event.endReason)) {
             event.endReason = 'target_reached';
@@ -251,7 +238,6 @@ app.post('/api/device/sync', requireFirebase, async (req, res) => {
           };
         }
         await db.ref().update(updates);
-        await pushSavedUpdates(updates);
       } else {
         // Preserve original offline-sync behavior for older firmware.
         await db.ref(`${paths.records}/${eventId}`).set(record);
@@ -293,7 +279,7 @@ app.get('/api/feeding-status', ...protectedApi, ownerOrAdmin, async (_req, res) 
 });
 app.get('/api/health', (_req, res) => res.json({ ok: true, firebaseConfigured: firebaseReady, timestamp: new Date().toISOString() }));
 // Current connection status computed from last successful ESP32 heartbeat.
-app.get('/api/device-status', ...protectedApi, adminOnly, async (_req, res) => {
+app.get('/api/device-status', ...protectedApi, ownerOrAdmin, async (_req, res) => {
   try {
     const raw = (await db.ref(paths.device).get()).val();
     res.set('Cache-Control', 'no-store');
@@ -317,32 +303,6 @@ app.get('/api/me', ...protectedApi, async (req, res) => {
     const role = storedRole === 'Farm Owner/Admin' ? 'Admin' : (normalizeRole(storedRole) || 'Farm Worker');
     res.json({ uid: req.user.uid, email: req.user.email || '', displayName: req.user.name || '', role });
   } catch (_) { res.status(500).json({ error: 'Could not retrieve your assigned role.' }); }
-});
-// Read current verification state directly from Firebase, not stale session claims.
-app.get('/api/account/email-verification', ...protectedApi, async (req,res) => {
-  try {
-    const user = await admin.auth().getUser(req.user.uid);
-    res.set('Cache-Control','no-store').json({verified:user.emailVerified === true});
-  } catch (_) { res.status(500).json({error:'Unable to check email verification.'}); }
-});
-// Reauthenticate with the existing password to obtain a Firebase ID token.
-app.post('/api/account/email-verification', ...protectedApi, async (req,res) => {
-  try {
-    const user = await admin.auth().getUser(req.user.uid);
-    if (user.emailVerified) return res.json({verified:true});
-    const password = req.body?.password;
-    if (typeof password !== 'string' || !password) return res.status(400).json({error:'Enter your current password.'});
-    const key = process.env.FIREBASE_WEB_API_KEY;
-    if (!key || !user.email) return res.status(503).json({error:'Email verification is unavailable.'});
-    const base = 'https://identitytoolkit.googleapis.com/v1/accounts:';
-    const call = (action, payload) => fetch(base+action+'?key='+encodeURIComponent(key),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    const login = await call('signInWithPassword',{email:user.email,password,returnSecureToken:true});
-    const data = await login.json();
-    if (!login.ok || data.localId !== user.uid) return res.status(400).json({error:'Could not confirm your password. Check your credentials or try again later.'});
-    const sent = await call('sendOobCode',{requestType:'VERIFY_EMAIL',idToken:data.idToken});
-    if (!sent.ok) return res.status(400).json({error:'Firebase could not send the verification email. Try again later.'});
-    res.json({verified:false,message:'Verification email sent. Open the link in your inbox, then check verification status.'});
-  } catch (_) { res.status(500).json({error:'Unable to send verification email.'}); }
 });
 // Firebase Authentication REST endpoints. CAPTCHA is intentionally not used.
 app.post('/api/auth/login', async (req, res) => {
@@ -430,8 +390,10 @@ app.post('/api/auth/register', async (req, res) => {
     if (!firebaseReady || !db) return res.status(503).json({ error: 'Configure Firebase Admin SDK and Realtime Database before creating accounts.' });
     if (!process.env.FIREBASE_WEB_API_KEY) return res.status(503).json({ error: 'Set FIREBASE_WEB_API_KEY in the server .env file.' });
     const { email, password } = req.body || {};
-    const role = "Farm Worker";
+    const role = normalizeRole(req.body?.role);
     if (!email || !password || String(password).length < 10 || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9\s]/.test(password)) return res.status(400).json({ error: 'Password must contain at least 10 characters, one uppercase letter, one number, and one special character.' });
+    if (!role) return res.status(400).json({ error: 'Choose Farm Owner, Farm Worker, or Admin when creating the account.' });
+    if (role !== 'Farm Worker') return res.status(403).json({error:'New accounts are created as Farm Worker. An administrator must assign elevated roles.'});
     const response = await fetch(`https\://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(process.env.FIREBASE_WEB_API_KEY)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true })
     });
@@ -455,59 +417,6 @@ app.post('/api/auth/register', async (req, res) => {
     await createLoginSession(res, data.idToken, false);
     return res.status(201).json({ user: { uid: data.localId, email: data.email, displayName: '', role } });
   } catch (err) { return res.status(500).json({ error: 'Registration could not be completed.', detail: err.message }); }
-});
-// Account management: existing administrators may assign roles without Firebase Console.
-app.get('/api/admin/users', ...protectedApi, requireAdmin, async (req,res) => {
-  try {
-    const page = await admin.auth().listUsers(100, typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined);
-    const users = await Promise.all(page.users.map(async u => {
-      const stored = (await db.ref(`userRoles/${u.uid}`).get()).val();
-      return {uid:u.uid,email:u.email || '',role:stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored) || 'Farm Worker',disabled:u.disabled};
-    }));
-    res.set('Cache-Control','no-store').json({users,nextPageToken:page.pageToken || null});
-  } catch (err) { res.status(500).json({error:'Could not load accounts.'}); }
-});
-app.put('/api/admin/users/:uid/role', ...protectedApi, requireAdmin, async (req,res) => {
-  const uid = req.params.uid;
-  const nextRole = normalizeRole(req.body?.role);
-  if (!req.is('application/json') || !nextRole || !uid || uid.length > 128 || /[.#$\[\]\/]/.test(uid)) return res.status(400).json({error:'Invalid account or role.'});
-  if (uid === req.user.uid) return res.status(403).json({error:'You cannot change your own role.'});
-  try {
-    const target = await admin.auth().getUser(uid);
-    if (target.disabled) return res.status(409).json({error:'Disabled accounts cannot be assigned roles here.'});
-    const ref = db.ref(`userRoles/${uid}`);
-    // Existing administrators are protected from demotion, including legacy roles.
-    const result = await ref.transaction(old => {
-      if (old === 'Admin' || old === 'Farm Owner/Admin') return;
-      return nextRole;
-    });
-    if (!result.committed) return res.status(409).json({error:'Existing administrator roles are protected.'});
-    let warning = '';
-    try { await writeActivity(req,'Changed user role','User management',{targetUid:uid,targetEmail:target.email || '',role:nextRole}); }
-    catch (_) { warning = ' Role saved, but activity logging failed.'; }
-    try { await admin.auth().revokeRefreshTokens(uid); }
-    catch (_) { warning += ' Session revocation failed; ask the user to sign out and back in.'; }
-    res.json({message:'Role saved. The user should sign in again.' + warning});
-  } catch (err) { res.status(500).json({error:'Could not assign role. Refresh the account list to verify the current role.'}); }
-});
-// Account removal is restricted to administrators; historical records are retained.
-app.delete('/api/admin/users/:uid', ...protectedApi, requireAdmin, async (req,res)=>{
-  const uid=req.params.uid;
-  if(!uid || uid.length>128 || /[.#$\[\]\/]/.test(uid) || uid===req.user.uid) return res.status(400).json({error:'Invalid or protected account.'});
-  try {
-    const roleRef=db.ref('userRoles/'+uid);
-    const stored=(await roleRef.get()).val();
-    if(stored==='Admin'||stored==='Farm Owner/Admin') return res.status(403).json({error:'Administrator accounts are protected.'});
-    let target; try {target=await admin.auth().getUser(uid);} catch(e){if(e.code!=='auth/user-not-found')throw e;}
-    if(target){await admin.auth().updateUser(uid,{disabled:true});await admin.auth().revokeRefreshTokens(uid);}
-    const schedules=await db.ref(paths.schedules).get();
-    const updates={['userRoles/'+uid]:null,['notificationDevices/'+uid]:null};
-    schedules.forEach(child=>{const item=child.val();if(item?.createdBy===uid&&!item.archived)updates[paths.schedules+'/'+child.key]=null;});
-    await db.ref().update(updates);
-    if(target)await admin.auth().deleteUser(uid);
-    try{await writeActivity(req,'Deleted account','User management',{targetUid:uid,targetEmail:target?.email||''});}catch(e){console.error('Account deletion audit failed',e.message);}
-    res.json({message:'Account and active schedules removed. Historical records retained.'});
-  }catch(e){res.status(500).json({error:'Deletion not fully confirmed. Account may be disabled; refresh and retry cleanup.'});}
 });
 function normalizeRole(value) {
   return ['Farm Owner', 'Farm Worker', 'Admin'].includes(value) ? value : null;
@@ -545,9 +454,7 @@ app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
       source: 'ESP32_HX711',
       updatedAt: new Date().toISOString()
     };
-    const previousStock = (await db.ref(paths.stock).get()).val();
     await db.ref(paths.stock).set(stock);
-    if (previousStock?.status === 'NORMAL' && stock.status === 'LOW') await directPush('stock:'+stock.updatedAt,'Low feed stock',`Feed remaining: ${stock.percentage}%`);
     return res.json({ ok: true, feedStock: stock });
   } catch (err) {
     console.error('[FEED STOCK ERROR]', err);
@@ -597,8 +504,7 @@ app.get('/api/schedules/history', ...protectedApi, async (req, res) => {
 
 app.get('/api/activity', ...protectedApi, ownerOrAdmin, async (_req, res) => {
   try {
-    const raw = await db.ref(paths.audit).get().then(s => s.val());
-    const rows = Object.entries(raw || {}).filter(([,item])=>item && typeof item==='object').map(([id,item])=>({...item,id}));
+    const rows = objectValues(await db.ref(paths.audit).get().then(s => s.val()));
     rows.sort((a,b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
     res.json({ activity: rows.slice(0, 100), totalCount: rows.length });
   } catch (err) { res.status(500).json({ error: 'Could not read user activity.', detail: err.message }); }
@@ -642,6 +548,10 @@ app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
 // Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
+    if(process.env.ENABLE_RTC_OFFLINE==='true') {
+      const active=Object.values((await db.ref(paths.commands).get()).val()||{}).some(c=>c?.rtcAdvance && c.status==='claimed');
+      if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
+    }
     const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
     if (!['once','weekly'].includes(mode)) return res.status(400).json({error:'Choose one-time or weekly schedule.'});
     if (mode==='once' && (!/^\d{4}-\d{2}-\d{2}$/.test(String(date||'')) || !Number.isFinite(Date.parse(date+'T00:00:00Z')))) return res.status(400).json({error:'Select a valid one-time date.'});
@@ -662,6 +572,10 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
 });
 app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
+    if(process.env.ENABLE_RTC_OFFLINE==='true') {
+      const active=Object.values((await db.ref(paths.commands).get()).val()||{}).some(c=>c?.rtcAdvance && c.status==='claimed');
+      if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
+    }
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
     const snap = await ref.get();
     if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
@@ -679,6 +593,10 @@ app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, r
 });
 app.delete('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
+    if(process.env.ENABLE_RTC_OFFLINE==='true') {
+      const active=Object.values((await db.ref(paths.commands).get()).val()||{}).some(c=>c?.rtcAdvance && c.status==='claimed');
+      if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
+    }
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
     const snap = await ref.get();
     if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
@@ -704,8 +622,7 @@ app.post('/api/notifications', ...protectedApi, ownerOrAdmin, async (req, res) =
     const ref = db.ref(paths.notifications).push();
     const item = { title: title.trim(), message: message.trim(), type, timestamp: new Date().toISOString(), createdBy: req.user.uid };
     await ref.set(item);
-    const push = await directPush('notification:'+ref.key,item.title,item.message,String(item.type).toLowerCase());
-    res.status(201).json({ id: ref.key, ...item, push });
+    res.status(201).json({ id: ref.key, ...item });
   } catch (err) { res.status(500).json({ error: 'Could not save notification.', detail: err.message }); }
 });
 // Admin-only device configuration and maintenance request queue.
@@ -851,7 +768,7 @@ async function dispatchScheduledFeedings() {
   try {
     // Run cleanup even when there are no schedules due.
     await expirePendingFeedings();
-    if (!AUTO_SCHEDULE_ENABLED) return;
+    if (!AUTO_SCHEDULE_ENABLED || process.env.ENABLE_RTC_OFFLINE === 'true') return;
     const clock = scheduleClock();
     const clockKey = `${clock.isoDate} ${clock.time}`;
     const schedules = (await db.ref(paths.schedules).get()).val() || {};
@@ -920,6 +837,82 @@ async function dispatchScheduledFeedings() {
 }
 if (!process.env.VERCEL) setInterval(dispatchScheduledFeedings, SCHEDULE_TICK_MS);
 console.log(`[SCHEDULE] Dispatcher ${AUTO_SCHEDULE_ENABLED ? 'ENABLED' : 'DISABLED'} timezone=${SCHEDULE_TZ}`);
+// Explicit admin recovery only. Never replay an uncertain feeding command.
+app.post('/api/feeding-recovery/:id', ...protectedApi, adminOnly, async (req,res)=>{
+  try {
+    const id=req.params.id;
+    if (!/^[A-Za-z0-9_-]{8,100}$/.test(id) || req.body?.confirmedPowerOffAndInspected !== true)
+      return res.status(400).json({error:'Confirm controller and motor are off and inspect the feed first.'});
+    const device=liveDeviceStatus(await read('device'));
+    if(device.online) return res.status(409).json({error:'Turn off ESP32 and wait until Offline.'});
+    const ref=db.ref(`${paths.commands}/${id}`);
+    const initial=(await ref.get()).val();
+    if(!initial || initial.type!=='feeding_assignment') return res.status(404).json({error:'Unknown feeding command'});
+    const tx=await ref.transaction(c=>{
+      if(!c || c.type!=='feeding_assignment' || !(c.status==='claimed' || (c.status==='pending' && c.claim))) return undefined;
+      return {...c,status:'failed',finishedAt:new Date().toISOString(),deviceNote:'Manually resolved; actual feed unverified; no automatic retry',resolvedBy:req.user.uid};
+    },undefined,false);
+    if(!tx.committed) return res.status(409).json({error:'Command no longer unresolved'});
+    return res.json({ok:true,id,status:'failed'});
+  } catch(e){return res.status(500).json({error:e.message});}
+});
+// RTC advance delivery: one immutable upcoming group, reserved before transmission.
+let rtcDeliveryBusy = false;
+app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
+  if(!deviceAuthorized(req,res)) return;
+  const deviceId=String(req.query.deviceId||'');
+  if(deviceId!==(process.env.ESP32_DEVICE_ID||'hog-controller-01')) return res.status(403).json({error:'Device mismatch'});
+  if(process.env.ENABLE_RTC_OFFLINE!=='true' || !AUTO_SCHEDULE_ENABLED) return res.json({command:null,serverEpoch:Math.floor(Date.now()/1000)});
+  if(SCHEDULE_TZ!=='Asia/Manila') return res.status(409).json({error:'RTC mode requires Asia/Manila'});
+  if(rtcDeliveryBusy) return res.status(503).json({error:'Retry'});
+  rtcDeliveryBusy=true;
+  try {
+    const now=Date.now(), epoch=Math.floor(now/1000);
+    const commands=(await db.ref(paths.commands).get()).val()||{};
+    const reserved=Object.entries(commands).find(([,c])=>c?.status==='claimed' && c.rtcAdvance===true);
+    if(reserved) return res.json({serverEpoch:epoch,command:{id:reserved[0],...reserved[1]}});
+    if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed'||(c.status==='pending'&&Date.parse(c.expiresAt)>now)))) return res.json({serverEpoch:epoch,command:null});
+    const schedules=(await db.ref(paths.schedules).get()).val()||{};
+    const groups=new Map();
+    for(let day=0;day<8;day++) {
+      const clock=scheduleClock(new Date(now+day*86400000));
+      for(const [id,x] of Object.entries(schedules)) {
+        if(!x || x.enabled!==true || x.archived) continue;
+        if(x.mode==='once'?x.date!==clock.isoDate:!scheduleDaysMatch(x.days,clock.day)) continue;
+        for(const m of (Array.isArray(x.meals)&&x.meals.length?x.meals:[{time:x.time}])) {
+          if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(m.time||'')) continue;
+          const due=Date.parse(`${clock.isoDate}T${m.time}:00+08:00`);
+          if(due+60000<=now || due>now+7*86400000) continue;
+          const key=`sch_group_${clock.date}_${m.time.replace(':','')}`;
+          if(commands[key]) continue;
+          if(!groups.has(due)) groups.set(due,{key,items:[]});
+          groups.get(due).items.push([id,x]);
+        }
+      }
+    }
+    const due=[...groups.keys()].sort((a,b)=>a-b)[0];
+    if(due===undefined) return res.json({serverEpoch:epoch,command:null});
+    const {key,items}=groups.get(due), assignments=[1,2,3].map(hog=>({hog,enabled:false,targetGrams:0}));
+    for(const [,x] of items) {
+      const pen=Number(x.pen), grams=Math.round(Number(x.amountKg)*1000);
+      if(![1,2,3].includes(pen)||!Number.isInteger(grams)||grams<100||grams>4000||assignments[pen-1].enabled) return res.status(409).json({error:'Invalid or conflicting scheduled group'});
+      assignments[pen-1]={hog:pen,enabled:true,targetGrams:grams};
+    }
+    const command={type:'feeding_assignment',source:'schedule',rtcAdvance:true,status:'claimed',claimedBy:deviceId,claimedAt:new Date().toISOString(),createdAt:new Date().toISOString(),dueEpoch:Math.floor(due/1000),expiresAt:new Date(due+60000).toISOString(),scheduleIds:items.map(([id])=>id),assignments};
+    const tx=await db.ref(`${paths.commands}/${key}`).transaction(old=>old===null?command:undefined,undefined,false);
+    if(!tx.committed) return res.status(503).json({error:'Retry reservation'});
+    return res.json({serverEpoch:epoch,command:{id:key,...command}});
+  } catch(e){return res.status(500).json({error:e.message});} finally {rtcDeliveryBusy=false;}
+});
+app.post('/api/device/rtc-ack',requireFirebase,async(req,res)=>{
+  if(!deviceAuthorized(req,res))return;
+  const id=String(req.body?.id||'');
+  if(!/^sch_group_\d{8}_\d{4}$/.test(id))return res.status(400).json({error:'Invalid id'});
+  try {const ref=db.ref(`${paths.commands}/${id}`), c=(await ref.get()).val();
+    if(!c?.rtcAdvance||c.status!=='claimed'||c.claimedBy!==req.body.deviceId)return res.status(409).json({error:'Not reserved'});
+    await ref.update({rtcStoredAt:new Date().toISOString()}); return res.json({ok:true});
+  }catch(e){return res.status(500).json({error:e.message});}
+});
 app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
   if (!deviceAuthorized(req, res)) return;
   try {
@@ -931,7 +924,6 @@ app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
         error: 'Device ID mismatch'
       });
     }
-    if (process.env.VERCEL) await dispatchScheduledFeedings();
     const all = (await db.ref(paths.commands).get()).val() || {};
     const now = Date.now();
     const remainingCooldown = cooldownRemaining(all, now);
@@ -1044,7 +1036,6 @@ app.post('/api/device/feeding-alert',requireFirebase,async(req,res)=>{
       durationMs:Number(req.body?.durationMs)||0,estimatedGrams:Number(req.body?.estimatedGrams)||0,
       timestamp:new Date().toISOString(),source:'esp32'};
     await db.ref(`${paths.notifications}/${key}`).transaction(old=>old===null?record:undefined,undefined,false);
-    await directPush('notification:'+key,record.title,record.message,record.type);
     res.json({ok:true});
   }catch(e){res.status(500).json({error:'Unable to store device alert'});}
 });
@@ -1129,6 +1120,10 @@ app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
     const result=String(req.body?.result||'failed');
     if(!['completed','failed'].includes(result))return res.status(400).json({error:'Invalid result'});
     await ref.update({status:result,finishedAt:new Date().toISOString(),deviceNote:String(req.body?.note||'').slice(0,120)});
+    if(current.rtcAdvance) for(const sid of current.scheduleIds||[]) {
+      const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
+      if(x?.mode==='once') await sr.update({archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id});
+    }
     res.json({ok:true});
   }catch(e){res.status(500).json({error:e.message});}
 });
@@ -1178,7 +1173,6 @@ app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
       };
     }
     await db.ref().update(updates);
-    await pushSavedUpdates(updates);
     return res.json({ok:true,eventId});
   } catch (err) {
     console.error('PIR event failed:',err.message);
@@ -1227,7 +1221,18 @@ app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not f
 module.exports = app;
 if (!process.env.VERCEL && require.main === module) {
 const server = app.listen(PORT, () => console.log(`Enriquez Farm dashboard running at http\://localhost:${PORT}`));
-// Direct push handles API events; no duplicate background listeners.
+// Advertise the current LAN address via mDNS; no fixed IP required.
+server.on('listening', () => {
+  try {
+    const { Bonjour } = require('bonjour-service');
+    const bonjour = new Bonjour();
+    const service = bonjour.publish({name:'Enriquez Feeder', host:'feeder-server.local', type:'http', port:PORT});
+    service.on('error', err => console.error('[DISCOVERY]', err.message));
+    console.log(`[DISCOVERY] feeder-server.local:${PORT}`);
+    server.once('close', () => bonjour.destroy());
+  } catch (err) { console.error('[DISCOVERY] Install bonjour-service: npm install bonjour-service', err.message); }
+});
+server.on('listening', () => { if (firebaseReady) require('./push-notifications')(admin, db, paths, liveDeviceStatus); });
 server.on('error', err => {
   if (err && err.code === 'EADDRINUSE') {
     console.error(`\nPort ${PORT} is already in use. Do not start a second server. In the other VS Code terminal press Ctrl+C, or find the PID with: netstat -ano | findstr :${PORT}`);
