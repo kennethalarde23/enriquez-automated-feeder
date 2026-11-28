@@ -11,6 +11,7 @@ app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '100kb' }));
 app.use(morgan('dev'));
+app.use('/api/device', (_req,res,next)=>{res.set('Cache-Control','no-store');next();});
 let firebaseReady = false;
 let db = null;
 try {
@@ -623,6 +624,24 @@ app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
   res.json({ groupedWeeklyMeals: true, version: 2 });
 });
 // Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
+// Five-minute advance policy, using the same Manila clock as RTC scheduling.
+function scheduleLeadError(schedule, now = Date.now()) {
+  const clock = scheduleClock(new Date(now));
+  const minimum = Math.floor(now / 60000) * 60000 + 5 * 60000;
+  const times = Array.isArray(schedule.meals) && schedule.meals.length ? schedule.meals.map(m => m.time) : [schedule.time];
+  const message = 'Feeding schedules must be set at least 5 minutes in advance. Please select a later time.';
+  if (schedule.mode === 'once') {
+    const due = Date.parse(`${schedule.date}T${schedule.time}:00+08:00`);
+    if (!Number.isFinite(due) || due < minimum) return message;
+  } else if (scheduleDaysMatch(schedule.days, clock.day)) {
+    for (const time of times) {
+      const due = Date.parse(`${clock.isoDate}T${time}:00+08:00`);
+      // Earlier weekly meals have already passed; their next occurrence is a later day.
+      if (due >= Math.floor(now / 60000) * 60000 && due < minimum) return message;
+    }
+  }
+  return null;
+}
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
     const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
@@ -638,6 +657,8 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
     const actorName = req.user.name || req.user.displayName || (req.user.email ? req.user.email.split('@')[0] : 'User');
     const ref = db.ref(paths.schedules).push();
     const schedule = { mode, date:mode==='once'?date:null, meal:meals?'grouped':meal, meals:meals||null, archived:false, time:meals?null:time, pen: ['1','2','3'].includes(String(pen)) ? String(pen) : '1', amountKg: amount, enabled: Boolean(enabled), days: Array.isArray(days) ? days : [], createdAt: new Date().toISOString(), createdBy: req.user.uid, createdByName: actorName, createdByEmail: req.user.email || '', createdByRole: req.userRole };
+    const leadError = scheduleLeadError(schedule);
+    if (leadError) return res.status(400).json({error:leadError});
     await ref.set(schedule);
     await writeActivity(req, 'Created schedule', `Hog Pen ${schedule.pen}`, { scheduleId: ref.key, time:meals?meals.map(m=>m.time).join(', '):time, amountKg: amount, days: schedule.days });
     res.status(201).json({ id: ref.key, ...schedule });
@@ -655,6 +676,11 @@ app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, r
     if (req.body.pen !== undefined && ['1','2','3'].includes(String(req.body.pen))) allowed.pen = String(req.body.pen);
     if (req.body.amountKg !== undefined && numeric(req.body.amountKg) > 0) allowed.amountKg = numeric(req.body.amountKg);
     if (!Object.keys(allowed).length) return res.status(400).json({ error: 'No valid schedule changes were supplied.' });
+    const proposed = {...snap.val(), ...allowed};
+    if (proposed.enabled && (allowed.enabled === true || allowed.time !== undefined)) {
+      const leadError = scheduleLeadError(proposed);
+      if (leadError) return res.status(400).json({error:leadError});
+    }
     await ref.update({ ...allowed, updatedAt: new Date().toISOString(), updatedBy: req.user.uid, updatedByName: req.user.name || req.user.displayName || req.user.email || 'User', updatedByRole: req.userRole });
     await writeActivity(req, 'Updated schedule', `Hog Pen ${allowed.pen || snap.val().pen || '—'}`, { scheduleId: req.params.id, changes: allowed });
     res.json({ ok: true });
@@ -900,7 +926,7 @@ async function dispatchScheduledFeedings() {
     console.error('[SCHEDULE] Dispatcher failed:', err.message);
   } finally { scheduleDispatchBusy = false; }
 }
-setInterval(dispatchScheduledFeedings, SCHEDULE_TICK_MS);
+if (!process.env.VERCEL) setInterval(dispatchScheduledFeedings, SCHEDULE_TICK_MS);
 console.log(`[SCHEDULE] Dispatcher ${AUTO_SCHEDULE_ENABLED ? 'ENABLED' : 'DISABLED'} timezone=${SCHEDULE_TZ}`);
 app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
   if (!deviceAuthorized(req, res)) return;
@@ -913,6 +939,7 @@ app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
         error: 'Device ID mismatch'
       });
     }
+    if (process.env.VERCEL) await dispatchScheduledFeedings();
     const all = (await db.ref(paths.commands).get()).val() || {};
     const now = Date.now();
     const remainingCooldown = cooldownRemaining(all, now);
@@ -1203,6 +1230,8 @@ app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (_req, res) =>
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found.' }));
+module.exports = app;
+if (!process.env.VERCEL && require.main === module) {
 const server = app.listen(PORT, () => console.log(`Enriquez Farm dashboard running at http\://localhost:${PORT}`));
 server.on('listening', () => { if (firebaseReady) require('./push-notifications')(admin, db, paths, liveDeviceStatus); });
 server.on('error', err => {
@@ -1214,3 +1243,5 @@ server.on('error', err => {
   console.error('Server failed to start:', err);
   process.exitCode = 1;
 });
+
+}
