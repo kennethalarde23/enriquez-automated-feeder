@@ -874,14 +874,16 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
     if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed'||(c.status==='pending'&&Date.parse(c.expiresAt)>now)))) return res.json({serverEpoch:epoch,command:null});
     const schedules=(await db.ref(paths.schedules).get()).val()||{};
     const groups=new Map();
-    for(let day=0;day<8;day++) {
+    // Include yesterday for schedules whose five-minute delay crosses midnight.
+    for(let day=-1;day<8;day++) {
       const clock=scheduleClock(new Date(now+day*86400000));
       for(const [id,x] of Object.entries(schedules)) {
         if(!x || x.enabled!==true || x.archived) continue;
         if(x.mode==='once'?x.date!==clock.isoDate:!scheduleDaysMatch(x.days,clock.day)) continue;
         for(const m of (Array.isArray(x.meals)&&x.meals.length?x.meals:[{time:x.time}])) {
           if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(m.time||'')) continue;
-          const due=Date.parse(`${clock.isoDate}T${m.time}:00+08:00`);
+          // Keep the selected schedule and command ID unchanged; execute five minutes later.
+          const due=Date.parse(`${clock.isoDate}T${m.time}:00+08:00`)+5*60*1000;
           if(due+60000<=now || due>now+7*86400000) continue;
           const key=`sch_group_${clock.date}_${m.time.replace(':','')}`;
           if(commands[key]) continue;
