@@ -238,6 +238,10 @@ app.post('/api/device/sync', requireFirebase, async (req, res) => {
           };
         }
         await db.ref().update(updates);
+        if (kind === 'feeding_complete' && process.env.VERCEL) {
+          for (const alert of alerts) await dispatchHostedPush('anomaly:'+eventId+'_'+alert.rule, alert.title||'Feeding anomaly', alert.message||alert.description||alert.rule||'Check System Alerts.');
+          await dispatchHostedPush('feeding:'+eventId, event.endReason==='target_reached'?'Feeding completed':'Feeding stopped', `Hog ${hog}: ${event.endReason}`);
+        }
       } else {
         // Preserve original offline-sync behavior for older firmware.
         await db.ref(`${paths.records}/${eventId}`).set(record);
@@ -615,6 +619,16 @@ app.get('/api/alerts', ...protectedApi, async (_req, res) => {
     res.json({ alerts: all });
   } catch (err) { res.status(500).json({ error: 'Could not read alerts.', detail: err.message }); }
 });
+// Await FCM inside Vercel requests; local servers retain their existing listeners.
+async function dispatchHostedPush(key, title, body, type) {
+  if (!process.env.VERCEL) return { background: true };
+  try {
+    return await require('./push-notifications').createSender(admin, db)(key, title, body, type);
+  } catch (err) {
+    console.error('[PUSH] Direct dispatch failed:', err.code || err.message);
+    return { error: 'Push dispatch failed' };
+  }
+}
 app.post('/api/notifications', ...protectedApi, ownerOrAdmin, async (req, res) => {
   try {
     const { title, message, type = 'info' } = req.body || {};
@@ -622,7 +636,8 @@ app.post('/api/notifications', ...protectedApi, ownerOrAdmin, async (req, res) =
     const ref = db.ref(paths.notifications).push();
     const item = { title: title.trim(), message: message.trim(), type, timestamp: new Date().toISOString(), createdBy: req.user.uid };
     await ref.set(item);
-    res.status(201).json({ id: ref.key, ...item });
+    const push = await dispatchHostedPush('notification:'+ref.key, item.title, item.message, String(item.type).toLowerCase());
+    res.status(201).json({ id: ref.key, ...item, push });
   } catch (err) { res.status(500).json({ error: 'Could not save notification.', detail: err.message }); }
 });
 // Admin-only device configuration and maintenance request queue.
@@ -1038,6 +1053,7 @@ app.post('/api/device/feeding-alert',requireFirebase,async(req,res)=>{
       durationMs:Number(req.body?.durationMs)||0,estimatedGrams:Number(req.body?.estimatedGrams)||0,
       timestamp:new Date().toISOString(),source:'esp32'};
     await db.ref(`${paths.notifications}/${key}`).transaction(old=>old===null?record:undefined,undefined,false);
+    await dispatchHostedPush('notification:'+key, record.title, record.message, record.type);
     res.json({ok:true});
   }catch(e){res.status(500).json({error:'Unable to store device alert'});}
 });
@@ -1175,6 +1191,8 @@ app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
       };
     }
     await db.ref().update(updates);
+    const alert = updates[`${paths.anomalies}/pir_${eventId}`];
+    if (alert) await dispatchHostedPush('anomaly:pir_'+eventId, alert.title, alert.message);
     return res.json({ok:true,eventId});
   } catch (err) {
     console.error('PIR event failed:',err.message);
