@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+*firebase-adminsdk*.json
+*serviceAccount*.json
+*service-account*.json
+firmware/
+.vercel/
+* - Copy.*
+node_modules/
+.env
+.env.*
+*- Copy.css
+*- Copy.js
