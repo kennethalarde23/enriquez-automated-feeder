@@ -1,0 +1,9 @@
+{
+  "name": "Enriquez Farm Alerts",
+  "short_name": "Farm Alerts",
+  "start_url": "/mobile-app.html",
+  "display": "standalone",
+  "background_color": "#f6f9f7",
+  "theme_color": "#126b42",
+  "description": "Mobile-friendly feeding alerts and monitoring for Enriquez Piggery Farm."
+}

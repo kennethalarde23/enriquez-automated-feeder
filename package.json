@@ -1,0 +1,23 @@
+
+{
+  "name": "enriquez-piggery-iot-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node.js backend and responsive dashboard for the IoT-Based Automated Feeding and Real-Time Monitoring System",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.0.2",
+    "helmet": "^8.0.0",
+    "morgan": "^1.10.0"
+  }
+}
+

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <link rel="icon" type="image/png" href="/images/enriquez-favicon-round.png?v=3">
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Sign in · Enriquez Farm</title><link rel="stylesheet" href="/css/style.css?v=portal4"><link rel="stylesheet" href="/css/auth-modern.css?v=4">
+<link rel="stylesheet" href="/css/mobile-responsive.css?v=portal3">
+</head>
+<body class="auth-body">
+  <main class="auth-layout">
+    <section class="auth-hero" aria-label="Enriquez Farm introduction">
+      <div class="auth-hero-content">
+        <div class="auth-hero-brand"><div class="auth-logo-frame"><img class="auth-logo" src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez Smart Feeder logo"></div><div class="auth-brand-copy"><span class="eyebrow">ENRIQUEZ PIGGERY FARM</span><span class="auth-brand-caption">IoT-Based Automated Feeding & Monitoring</span></div></div>
+        <div class="auth-hero-message"><span class="auth-hero-kicker">SMART FARM MANAGEMENT</span><h1>Feeding management,<br><em>made smarter.</em></h1>
+        <p>Monitor feeding operations, review dispensing records, and stay informed about your feeder from one secure workspace.</p></div>
+        <div class="hero-points"><span><b aria-hidden="true">✓</b> Feeding schedules</span><span><b aria-hidden="true">✓</b> Rule-based anomaly alerts</span><span><b aria-hidden="true">✓</b> Device & feeding records</span></div>
+      </div>
+      <div class="hero-orbit orbit-one"></div><div class="hero-orbit orbit-two"></div>
+    </section>
+    <section class="auth-panel"><div class="auth-card"><div class="auth-form-wrap"><div class="auth-card-accent" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div class="mobile-brand"><img class="brand-logo-mobile" src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez Smart Feeder logo"><span>Enriquez Farm</span></div>
+      <span class="eyebrow auth-form-eyebrow">✦ FARM MONITORING PORTAL</span><h2 id="auth-title">Welcome back</h2>
+      <p class="muted" id="auth-subtitle">Sign in to access your farm dashboard.</p>
+      <div id="auth-error" class="notice error hidden" role="alert"></div>
+      <div id="auth-success" class="notice success hidden" role="status"></div>
+      <form id="auth-form">
+        <label for="email">Email address</label><input id="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+        <label for="password">Password</label>
+        <div class="password-field"><input id="password" type="password" autocomplete="current-password" placeholder="Enter your password" required><button type="button" id="toggle-password" class="password-toggle" aria-label="Show password" aria-pressed="false">Show</button></div>
+        <div class="password-guidance hidden" id="password-guidance" aria-label="Password requirements">
+          <div class="strength-heading"><strong>Password strength</strong><span id="strength-label">Enter a password</span></div>
+          <div class="strength-track" role="progressbar" aria-label="Password strength" aria-valuemin="0" aria-valuemax="4" aria-valuenow="0" id="strength-track"><span id="strength-fill"></span></div>
+          <p class="requirements-heading">Your password must contain:</p>
+          <ul class="password-requirements" id="password-requirements">
+            <li id="req-length"><span class="req-icon" aria-hidden="true">○</span> At least 10 characters</li>
+            <li id="req-upper"><span class="req-icon" aria-hidden="true">○</span> One uppercase letter</li>
+            <li id="req-number"><span class="req-icon" aria-hidden="true">○</span> One number</li>
+            <li id="req-symbol"><span class="req-icon" aria-hidden="true">○</span> One special character</li>
+          </ul>
+        </div>
+        <div class="confirm-password-group hidden" id="confirm-password-group">
+          <label for="confirm-password">Confirm password</label>
+          <div class="password-field"><input id="confirm-password" type="password" autocomplete="new-password" placeholder="Re-enter your password"><button type="button" class="password-toggle" id="toggle-confirm-password" aria-label="Show confirmation password" aria-pressed="false">Show</button></div>
+          <p class="password-match" id="password-match" aria-live="polite"></p>
+        </div>
+        <div class="auth-options" id="signin-options"><label class="remember-option"><input id="remember-me" type="checkbox"> <span>Remember me</span></label><button type="button" class="text-button" id="forgot-password">Forgot password?</button></div>
+        <button class="btn btn-primary btn-wide" id="auth-submit" type="submit">Sign in <span>→</span></button>
+      </form>
+      <p class="auth-switch" id="auth-switch">New to the portal? <button type="button" class="text-button" id="toggle-auth">Create an account</button></p>
+      <p class="fine-print">Access is managed through Firebase Authentication.</p>
+    </div></div></section>
+  </main>
+  <footer class="auth-page-footer"><span>© 2026 Enriquez Piggery Farm</span><span>Automated Feeding &amp; Monitoring</span></footer>
+  <script src="/js/auth.js?v=4"></script>
+</body></html>

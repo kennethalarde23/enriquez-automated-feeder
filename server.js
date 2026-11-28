@@ -1,0 +1,1216 @@
+require('dotenv').config();
+const express = require('express');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const admin = require('firebase-admin');
+const path = require('path');
+const { analyze: analyzeFeeding } = require('./rbad');
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+app.disable('x-powered-by');
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: '100kb' }));
+app.use(morgan('dev'));
+let firebaseReady = false;
+let db = null;
+try {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON && process.env.FIREBASE_DATABASE_URL) {
+    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    admin.initializeApp({ credential: admin.credential.cert(serviceAccount), databaseURL: process.env.FIREBASE_DATABASE_URL });
+    db = admin.database();
+    firebaseReady = true;
+  } else {
+    console.warn('Firebase is not configured. Copy .env.example to .env and add your Firebase values.');
+  }
+} catch (err) {
+  console.error('Firebase initialization failed:', err.message);
+}
+const paths = {
+  records: process.env.DB_FEEDING_RECORDS_PATH || 'feedingRecords',
+  stock: process.env.DB_FEED_STOCK_PATH || 'feedStock',
+  device: process.env.DB_DEVICE_STATUS_PATH || 'deviceStatus',
+  schedules: process.env.DB_SCHEDULES_PATH || 'feedingSchedules',
+  anomalies: process.env.DB_ANOMALIES_PATH || 'anomalies',
+  notifications: process.env.DB_NOTIFICATIONS_PATH || 'notifications',
+  trays: process.env.DB_TRAY_DISTRIBUTION_PATH || 'trayDistribution',
+  commands: process.env.DB_COMMANDS_PATH || 'deviceCommands',
+  audit: process.env.DB_ACTIVITY_LOG_PATH || 'activityLog',
+  deviceConfig: process.env.DB_DEVICE_CONFIG_PATH || 'deviceConfig'
+};
+function requireFirebase(req, res, next) {
+  if (!firebaseReady || !db) return res.status(503).json({ error: 'Firebase is not configured. Set the server environment variables first.' });
+  next();
+}
+function readCookie(req, name) {
+  const header = req.headers.cookie || '';
+  const prefix = `${name}=`;
+  for (const part of header.split(';')) {
+    const item = part.trim();
+    if (item.startsWith(prefix)) return decodeURIComponent(item.slice(prefix.length));
+  }
+  return '';
+}
+function setAuthCookie(res, sessionCookie, rememberMe) {
+  const parts = [`enriquez_session=${encodeURIComponent(sessionCookie)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
+  if (process.env.NODE_ENV === 'production') parts.push('Secure');
+  if (rememberMe) parts.push(`Max-Age=${60 * 60 * 24 * 14}`);
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+function clearAuthCookie(res) {
+  const parts = ['enriquez_session=', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (process.env.NODE_ENV === 'production') parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+async function createLoginSession(res, idToken, rememberMe) {
+  const expiresIn = rememberMe ? 14 * 24 * 60 * 60 * 1000 : 5 * 60 * 60 * 1000;
+  const sessionCookie = await admin.auth().createSessionCookie(idToken, { expiresIn });
+  setAuthCookie(res, sessionCookie, Boolean(rememberMe));
+}
+async function requireUser(req, res, next) {
+  const sessionCookie = readCookie(req, 'enriquez_session');
+  if (!sessionCookie) return res.status(401).json({ error: 'Please sign in to continue.' });
+  try {
+    req.user = await admin.auth().verifySessionCookie(sessionCookie, true);
+    next();
+  } catch (_) {
+    clearAuthCookie(res);
+    return res.status(401).json({ error: 'Your session is invalid or expired. Please sign in again.' });
+  }
+}
+const protectedApi = [requireFirebase, requireUser];
+async function requireOwnerAdmin(req, res, next) {
+  try {
+    if (!firebaseReady || !db) return res.status(503).json({ error: 'Firebase is not configured.' });
+    const snap = await db.ref(`userRoles/${req.user.uid}`).get();
+    const assignedRole = snap.val();
+    if (!['Farm Owner', 'Admin', 'Farm Owner/Admin'].includes(assignedRole)) return res.status(403).json({ error: 'Only an assigned Farm Owner or Admin can perform this action.' });
+    req.userRole = assignedRole;
+    next();
+  } catch (err) { return res.status(500).json({ error: 'Could not verify account role.' }); }
+}
+async function requireKnownRole(req, res, next) {
+  try {
+    const snap = await db.ref(`userRoles/${req.user.uid}`).get();
+    const role = normalizeRole(snap.val()) || (snap.val() === 'Farm Owner/Admin' ? 'Admin' : null);
+    if (!role) return res.status(403).json({ error: 'Your account has no valid assigned role. Ask an Admin to review it.' });
+    req.userRole = role;
+    next();
+  } catch (err) { return res.status(500).json({ error: 'Could not verify account role.' }); }
+}
+async function requireAdmin(req, res, next) {
+  try {
+    const snap = await db.ref(`userRoles/${req.user.uid}`).get();
+    const role = normalizeRole(snap.val()) || (snap.val() === 'Farm Owner/Admin' ? 'Admin' : null);
+    if (role !== 'Admin') return res.status(403).json({ error: 'Only an assigned Admin can perform this action.' });
+    req.userRole = 'Admin';
+    next();
+  } catch (err) { return res.status(500).json({ error: 'Could not verify Admin role.' }); }
+}
+// Server-enforced RBAC: never trust role values supplied by the browser.
+const ROLE_PERMISSIONS = Object.freeze({
+  Admin: new Set(['dashboard','anomaly','schedules','records','alerts','device-settings','settings']),
+  'Farm Owner': new Set(['dashboard','anomaly','schedules','records','alerts','settings']),
+  'Farm Worker': new Set(['dashboard','schedules','alerts','settings'])
+});
+function allowRoles(...allowed) {
+  return async (req,res,next) => {
+    try {
+      const snap = await db.ref(`userRoles/${req.user.uid}`).get();
+      const stored = snap.val();
+      const role = stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored);
+      if (!role || !allowed.includes(role)) return res.status(403).json({error:'Access restricted for your assigned role.'});
+      req.userRole = role;
+      next();
+    } catch (_) { return res.status(500).json({error:'Could not verify access permissions.'}); }
+  };
+}
+const ownerOrAdmin = allowRoles('Farm Owner','Admin');
+const scheduleManagers = allowRoles('Admin','Farm Owner','Farm Worker');
+const adminOnly = allowRoles('Admin');
+async function writeActivity(req, action, entity, details = {}) {
+  const role = req.userRole || normalizeRole((await db.ref(`userRoles/${req.user.uid}`).get()).val()) || 'Farm Worker';
+  const actor = {
+    uid: req.user.uid,
+    name: req.user.name || req.user.displayName || (req.user.email ? req.user.email.split('@')[0] : 'User'),
+    email: req.user.email || '',
+    role: role === 'Farm Owner/Admin' ? 'Admin' : role
+  };
+  const entry = { action, entity, details, actor, actorUid: actor.uid, actorName: actor.name, actorEmail: actor.email, actorRole: actor.role, timestamp: new Date().toISOString() };
+  const ref = db.ref(paths.audit).push();
+  await ref.set(entry);
+  return entry;
+}
+const read = async (key) => (await db.ref(paths[key]).get()).val();
+const objectValues = value => {
+  if (!value) return [];
+  if (Array.isArray(value)) return value.filter(Boolean);
+  if (typeof value === 'object') return Object.entries(value).map(([id, item]) => ({ id, ...(item && typeof item === 'object' ? item : { value: item }) }));
+  return [];
+};
+// Device is considered online only while its heartbeat is fresh.
+// ESP32 firmware sends a heartbeat every 10 seconds.
+const DEVICE_OFFLINE_AFTER_MS = 35000;
+function liveDeviceStatus(raw) {
+  const device = raw && typeof raw === 'object' ? raw : {};
+  const lastSeen = device.lastSeen || device.last_seen || device.updatedAt || device.timestamp || null;
+  const timestamp = lastSeen ? Date.parse(String(lastSeen)) : NaN;
+  const age = Date.now() - timestamp;
+  const online = Number.isFinite(timestamp) && age >= -30000 && age < DEVICE_OFFLINE_AFTER_MS;
+  return { ...device, online, status: online ? 'Online' : 'Offline', lastSeen };
+}
+const numeric = value => Number.isFinite(Number(value)) ? Number(value) : null;
+const pick = (obj, keys) => { for (const key of keys) if (obj && obj[key] !== undefined && obj[key] !== null) return obj[key]; return null; };
+// ESP32 sync endpoint: protected by a dedicated device token, not a browser session.
+// Firmware retries queued events using stable eventId values; writes are idempotent.
+const crypto = require('crypto');
+function safeTokenMatch(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(String(provided));
+  const b = Buffer.from(String(expected));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+app.post('/api/device/sync', requireFirebase, async (req, res) => {
+  const expected = process.env.ESP32_SYNC_TOKEN;
+  const provided = req.get('x-device-token') || '';
+  if (!expected || expected.length < 24) return res.status(503).json({ error: 'Device sync is not configured. Set a long random ESP32_SYNC_TOKEN in .env.' });
+  if (!safeTokenMatch(provided, expected)) return res.status(401).json({ error: 'Device authentication failed.' });
+  try {
+    const body = req.body || {};
+    const deviceId = String(body.deviceId || '').trim();
+    const events = Array.isArray(body.events) ? body.events : [];
+    const status = body.status && typeof body.status === 'object' ? body.status : {};
+    if (!/^[A-Za-z0-9_-]{2,80}$/.test(deviceId)) return res.status(400).json({ error: 'A valid deviceId is required.' });
+    if (deviceId !== (process.env.ESP32_DEVICE_ID || 'hog-controller-01')) return res.status(403).json({ error: 'Unrecognized device ID.' });
+    if (events.length > 50) return res.status(413).json({ error: 'Send at most 50 queued events per batch.' });
+    const accepted = [];
+    for (const event of events) {
+      const eventId = String(event?.eventId || '');
+      if (!/^[A-Za-z0-9_-]{8,100}$/.test(eventId)) return res.status(400).json({ error: 'Each event requires a stable eventId (8–100 safe characters).' });
+      const suppliedTimestamp = String(event.timestamp || '');
+      const timestampIsValid = Boolean(suppliedTimestamp && Number.isFinite(Date.parse(suppliedTimestamp)));
+      const receivedAt = new Date().toISOString();
+      const amountGrams = Number(event.amountGrams);
+      if (!Number.isFinite(amountGrams) || amountGrams < 0 || amountGrams > 100000) return res.status(400).json({ error: `Invalid amountGrams for event ${eventId}.` });
+      const record = {
+        eventId, deviceId, timestamp: timestampIsValid ? suppliedTimestamp : receivedAt,
+        timestampEstimated: !timestampIsValid,
+        tray: String(event.tray || 'unspecified').slice(0, 40),
+        ...(typeof event.rfidUid === 'string' && /^[A-Fa-f0-9]{4,32}$/.test(event.rfidUid) ? { rfidUid: event.rfidUid.toUpperCase() } : {}),
+        ...(typeof event.animalId === 'string' && /^[A-Za-z0-9_-]{1,60}$/.test(event.animalId) ? { animalId: event.animalId } : {}),
+        ...(typeof event.timestampSource === 'string' ? { timestampSource: event.timestampSource.slice(0, 40) } : {}),
+        dispensedWeightKg: Number((amountGrams / 1000).toFixed(3)),
+        amountGrams,
+        source: 'esp32-offline-sync',
+        syncedAt: receivedAt,
+        ...(event.targetGrams != null && Number.isFinite(Number(event.targetGrams)) ? { targetWeightKg: Number((Number(event.targetGrams) / 1000).toFixed(3)) } : {})
+      };
+      // RBAD extension: new firmware sends kind=feeding_progress or feeding_complete.
+      // Legacy events without kind continue to behave exactly as before.
+      const kind = String(event.kind || '');
+      if (kind === 'feeding_progress' || kind === 'feeding_complete') {
+        const hog = Number(event.hog);
+        if (!Number.isInteger(hog) || hog < 1 || hog > 3) return res.status(400).json({ error: 'RBAD events require hog 1, 2, or 3.' });
+        if (typeof event.targetGrams !== 'number' || !Number.isFinite(event.targetGrams) || event.targetGrams <= 0 || event.targetGrams > 100000) return res.status(400).json({ error: 'RBAD requires a valid targetGrams number.' });
+        if (typeof event.amountGrams !== 'number' || !Number.isFinite(event.amountGrams) || event.amountGrams < 0 || event.amountGrams > 100000) return res.status(400).json({ error: 'RBAD requires a valid amountGrams number.' });
+        if (kind === 'feeding_complete' && !['target_reached','timeout','sensor_fault','cancelled','manual_stop'].includes(event.endReason)) {
+          // Firmware v2 reports a descriptive success note rather than a canonical reason.
+          if (typeof event.endReason === 'string' && /target reached/i.test(event.endReason)) {
+            event.endReason = 'target_reached';
+          } else return res.status(400).json({ error: 'Completed RBAD events require a valid endReason.' });
+        }
+        const estimated=event.estimated===true || event.dispensingMode==='estimated_time_backup';
+        const alerts = estimated ? [] : analyzeFeeding(event);
+        const statusName = kind === 'feeding_progress' ? 'DISPENSING' : alerts.length ? 'ANOMALY' : event.endReason === 'target_reached' ? 'TARGET_REACHED' : 'STOPPED';
+        const state = { hog, deviceId, eventId, sessionId: String(event.sessionId || '').slice(0,80), status:statusName,
+          targetGrams:event.targetGrams, actualGrams:estimated?null:event.amountGrams, estimatedGrams:estimated?event.amountGrams:null, estimated, dispensingMode:estimated?'estimated_time_backup':'measured_hx711', endReason:kind==='feeding_complete'?event.endReason:null,
+          gateCommand: String(event.gateCommand || 'unknown').slice(0,20), updatedAt:receivedAt, timestamp:record.timestamp,
+          motionSeen: event.pir?.valid===true ? event.pir.motionSeen===true : null, anomalyCount:alerts.length };
+        // One atomic multi-location update for state, record, and deterministic alert keys.
+        const updates = {};
+        updates[`feedingStatus/hog${hog}`] = state;
+        if (kind === 'feeding_complete') {
+          updates[`${paths.records}/${eventId}`] = {...record, hog, kind, endReason:event.endReason, anomalyStatus:statusName, estimated, dispensingMode:estimated?'estimated_time_backup':'measured_hx711', dispensedWeightKg:estimated?null:record.dispensedWeightKg, estimatedWeightKg:estimated?record.dispensedWeightKg:null,
+            dispenseDurationMs:Number.isFinite(event.dispenseDurationMs)?event.dispenseDurationMs:null};
+          for (const alert of alerts) updates[`${paths.anomalies}/${eventId}_${alert.rule}`] = {
+            ...alert, eventId, deviceId, hog, timestamp:receivedAt, status:'Open',
+            sessionId:state.sessionId
+          };
+        }
+        await db.ref().update(updates);
+      } else {
+        // Preserve original offline-sync behavior for older firmware.
+        await db.ref(`${paths.records}/${eventId}`).set(record);
+      }
+      accepted.push(eventId);
+    }
+    const now = new Date().toISOString();
+    const safeStatus = {
+      deviceId, online: true, status: 'Online', lastSeen: now,
+      lastSyncAt: now, lastSyncCount: accepted.length,
+      pendingEvents: Number.isInteger(status.pendingEvents) && status.pendingEvents >= 0 ? status.pendingEvents : 0,
+      firmwareVersion: String(status.firmwareVersion || 'unknown').slice(0, 40),
+      ...(Number.isFinite(Number(status.rssi)) ? { rssi: Number(status.rssi) } : {}),
+      ...(Number.isFinite(Number(status.batteryVoltage)) ? { batteryVoltage: Number(status.batteryVoltage) } : {}),
+      ...(typeof status.rtcAvailable === 'boolean' ? { rtcAvailable: status.rtcAvailable } : {}),
+      ...(typeof status.rfidAvailable === 'boolean' ? { rfidAvailable: status.rfidAvailable } : {}),
+      ...(typeof status.rtcTime === 'string' && Number.isFinite(Date.parse(status.rtcTime)) ? { rtcTime: status.rtcTime } : {}),
+      ...(typeof status.backupPowerActive === 'boolean' ? { backupPowerActive: status.backupPowerActive } : {})
+    };
+    await db.ref(paths.device).update(safeStatus);
+    res.json({ ok: true, acceptedEventIds: accepted, acceptedCount: accepted.length, pendingEventsReported: safeStatus.pendingEvents, syncedAt: now });
+  } catch (err) {
+    console.error('ESP32 sync failed:', err.message);
+    res.status(500).json({ error: 'Device sync failed. Keep local events and retry later.' });
+  }
+});
+// Per-hog dispensing status, using the same signed-in session as other dashboard APIs.
+app.get('/api/feeding-status', ...protectedApi, ownerOrAdmin, async (_req, res) => {
+  try {
+    const snapshot = (await db.ref('feedingStatus').get()).val() || {};
+    const now=Date.now();
+    const hogs=[1,2,3].map(hog=>{
+      const state=snapshot[`hog${hog}`] || {};
+      const age=Date.parse(state.updatedAt || '');
+      return {hog, ...state, status: !Number.isFinite(age) || now-age>90000 ? 'NO_RECENT_DATA' : state.status};
+    });
+    res.json({hogs, generatedAt:new Date().toISOString()});
+  } catch(err) {res.status(500).json({error:'Unable to load feeding status.'});}
+});
+app.get('/api/health', (_req, res) => res.json({ ok: true, firebaseConfigured: firebaseReady, timestamp: new Date().toISOString() }));
+// Current connection status computed from last successful ESP32 heartbeat.
+app.get('/api/device-status', ...protectedApi, adminOnly, async (_req, res) => {
+  try {
+    const raw = (await db.ref(paths.device).get()).val();
+    res.set('Cache-Control', 'no-store');
+    res.json(liveDeviceStatus(raw));
+  } catch (err) {
+    res.status(500).json({ error: 'Could not read device status.' });
+  }
+});
+// Roles are assigned in Realtime Database at userRoles/{Firebase UID}. The login dropdown is checked against this server-side role.
+app.get('/api/me', ...protectedApi, async (req, res) => {
+  try {
+    const roleRef = db.ref(`userRoles/${req.user.uid}`);
+    const snap = await roleRef.get();
+    let storedRole = snap.val();
+    // Older accounts may exist in Firebase Auth without a role mapping.
+    // Persist the safe default once; never overwrite an already assigned role.
+    if (!normalizeRole(storedRole) && storedRole !== 'Farm Owner/Admin') {
+      const result = await roleRef.transaction(currentRole => currentRole || 'Farm Worker');
+      storedRole = result.snapshot.val();
+    }
+    const role = storedRole === 'Farm Owner/Admin' ? 'Admin' : (normalizeRole(storedRole) || 'Farm Worker');
+    res.json({ uid: req.user.uid, email: req.user.email || '', displayName: req.user.name || '', role });
+  } catch (_) { res.status(500).json({ error: 'Could not retrieve your assigned role.' }); }
+});
+// Read current verification state directly from Firebase, not stale session claims.
+app.get('/api/account/email-verification', ...protectedApi, async (req,res) => {
+  try {
+    const user = await admin.auth().getUser(req.user.uid);
+    res.set('Cache-Control','no-store').json({verified:user.emailVerified === true});
+  } catch (_) { res.status(500).json({error:'Unable to check email verification.'}); }
+});
+// Reauthenticate with the existing password to obtain a Firebase ID token.
+app.post('/api/account/email-verification', ...protectedApi, async (req,res) => {
+  try {
+    const user = await admin.auth().getUser(req.user.uid);
+    if (user.emailVerified) return res.json({verified:true});
+    const password = req.body?.password;
+    if (typeof password !== 'string' || !password) return res.status(400).json({error:'Enter your current password.'});
+    const key = process.env.FIREBASE_WEB_API_KEY;
+    if (!key || !user.email) return res.status(503).json({error:'Email verification is unavailable.'});
+    const base = 'https://identitytoolkit.googleapis.com/v1/accounts:';
+    const call = (action, payload) => fetch(base+action+'?key='+encodeURIComponent(key),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const login = await call('signInWithPassword',{email:user.email,password,returnSecureToken:true});
+    const data = await login.json();
+    if (!login.ok || data.localId !== user.uid) return res.status(400).json({error:'Could not confirm your password. Check your credentials or try again later.'});
+    const sent = await call('sendOobCode',{requestType:'VERIFY_EMAIL',idToken:data.idToken});
+    if (!sent.ok) return res.status(400).json({error:'Firebase could not send the verification email. Try again later.'});
+    res.json({verified:false,message:'Verification email sent. Open the link in your inbox, then check verification status.'});
+  } catch (_) { res.status(500).json({error:'Unable to send verification email.'}); }
+});
+// Firebase Authentication REST endpoints. CAPTCHA is intentionally not used.
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    if (!process.env.FIREBASE_WEB_API_KEY) return res.status(503).json({ error: 'Set FIREBASE_WEB_API_KEY in the server .env file.' });
+    const { email, password } = req.body || {};
+    const rememberMe = req.body?.rememberMe === true;
+    if (!firebaseReady) return res.status(503).json({ error: 'Firebase is not configured on the server.' });
+    if (!email || !password) return res.status(400).json({ error: 'Enter your email and password.' });
+    const response = await fetch(`https\://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(process.env.FIREBASE_WEB_API_KEY)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true })
+    });
+    const data = await response.json();
+    if (!response.ok) return res.status(401).json({ error: authMessage(data.error?.message) });
+    await createLoginSession(res, data.idToken, rememberMe);
+    return res.json({ user: { uid: data.localId, email: data.email, displayName: data.displayName || '' } });
+  } catch (err) { return res.status(500).json({ error: 'Login could not be completed.', detail: err.message }); }
+});
+// Verify the existing password before changing Firebase credentials.
+app.post('/api/account/change-password', ...protectedApi, async (req, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (!currentPassword || !newPassword) return res.status(400).json({error:'Enter your current and new passwords.'});
+    if (newPassword.length < 10 || !/[A-Z]/.test(newPassword) || !/[0-9]/.test(newPassword) || !/[^A-Za-z0-9\s]/.test(newPassword)) return res.status(400).json({error:'Use at least 10 characters, one uppercase letter, one number and one symbol.'});
+    if (currentPassword === newPassword) return res.status(400).json({error:'Choose a different password.'});
+    const verified = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(process.env.FIREBASE_WEB_API_KEY || '')}`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({email:req.user.email,password:currentPassword,returnSecureToken:true})
+    });
+    const authData = await verified.json();
+    if (!verified.ok || authData.localId !== req.user.uid) return res.status(401).json({error:'Current password is incorrect. Accounts using Google sign-in may need to set a password through email reset.'});
+    await admin.auth().updateUser(req.user.uid, {password:newPassword});
+    // Audit only the successful action; never store passwords or tokens.
+    try { await writeActivity(req, 'Changed account password', 'Account security'); }
+    catch (auditError) { console.error('[AUDIT] Password change succeeded but audit write failed:', auditError.message); }
+    await admin.auth().revokeRefreshTokens(req.user.uid);
+    clearAuthCookie(res);
+    return res.json({message:'Password changed successfully. Sign in again with your new password.',signOut:true});
+  } catch (err) { return res.status(500).json({error:'Could not update your password. Please try again.'}); }
+});
+// Authenticated settings audit. Only predefined, non-sensitive actions are accepted.
+// The browser continues to store display preferences locally; the audit records
+// the action, not a claim that those preferences were saved server-side.
+app.post('/api/account/settings-activity', ...protectedApi, async (req, res) => {
+  const kind = String(req.body?.kind || '');
+  const actions = {
+    report_preferences: ['Saved display and report preferences', 'Browser preferences'],
+    theme: ['Changed appearance theme', 'Browser appearance'],
+    password_reset_request: ['Requested password reset email', 'Account security']
+  };
+  if (!Object.prototype.hasOwnProperty.call(actions, kind)) return res.status(400).json({error:'Invalid settings action.'});
+  try {
+    await writeActivity(req, actions[kind][0], actions[kind][1]);
+    res.json({ok:true});
+  } catch (err) { res.status(500).json({error:'Could not record settings activity.'}); }
+});
+app.post('/api/account/sign-out-all', ...protectedApi, async (req,res) => {
+  try { await admin.auth().revokeRefreshTokens(req.user.uid); clearAuthCookie(res); return res.json({message:'Sessions revoked. Sign in again.'}); }
+  catch (_) { return res.status(500).json({error:'Unable to revoke sessions.'}); }
+});
+app.post('/api/auth/logout', (_req, res) => { clearAuthCookie(res); res.json({ ok: true }); });
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    if (!process.env.FIREBASE_WEB_API_KEY) return res.status(503).json({ error: 'Set FIREBASE_WEB_API_KEY in the server .env file.' });
+    const email = String(req.body?.email || '').trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
+    const response = await fetch(`https\://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(process.env.FIREBASE_WEB_API_KEY)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestType: 'PASSWORD_RESET', email })
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      const code = data.error?.message || '';
+      if (['EMAIL_NOT_FOUND', 'USER_NOT_FOUND'].includes(code)) {
+        return res.json({ message: 'If an account exists for that email, a password reset link has been sent. Check your inbox and spam folder.' });
+      }
+      return res.status(400).json({ error: authMessage(code) });
+    }
+    return res.json({ message: 'If an account exists for that email, a password reset link has been sent. Check your inbox and spam folder.' });
+  } catch (err) { return res.status(500).json({ error: 'Password reset could not be requested.', detail: err.message }); }
+});
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    if (!firebaseReady || !db) return res.status(503).json({ error: 'Configure Firebase Admin SDK and Realtime Database before creating accounts.' });
+    if (!process.env.FIREBASE_WEB_API_KEY) return res.status(503).json({ error: 'Set FIREBASE_WEB_API_KEY in the server .env file.' });
+    const { email, password } = req.body || {};
+    const role = "Farm Worker";
+    if (!email || !password || String(password).length < 10 || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9\s]/.test(password)) return res.status(400).json({ error: 'Password must contain at least 10 characters, one uppercase letter, one number, and one special character.' });
+    const response = await fetch(`https\://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(process.env.FIREBASE_WEB_API_KEY)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true })
+    });
+    const data = await response.json();
+    if (!response.ok) return res.status(400).json({ error: authMessage(data.error?.message) });
+    // Save the selected role once, at account creation; normal login never changes it.
+    // If role persistence fails, roll back the newly created Auth user so the email
+    // is not stranded as an account that cannot finish portal registration.
+    try {
+      await db.ref(`userRoles/${data.localId}`).set(role);
+    } catch (roleError) {
+      try { await admin.auth().deleteUser(data.localId); } catch (rollbackError) {
+        console.error('Could not roll back incomplete account:', rollbackError.message);
+      }
+      console.error('Could not save role for newly registered account:', roleError.message);
+      return res.status(503).json({
+        error: 'Firebase created the account but could not save its role. Check the Realtime Database URL, service-account permissions, and database rules, then try again.',
+        detail: roleError.message
+      });
+    }
+    await createLoginSession(res, data.idToken, false);
+    return res.status(201).json({ user: { uid: data.localId, email: data.email, displayName: '', role } });
+  } catch (err) { return res.status(500).json({ error: 'Registration could not be completed.', detail: err.message }); }
+});
+// Account management: existing administrators may assign roles without Firebase Console.
+app.get('/api/admin/users', ...protectedApi, requireAdmin, async (req,res) => {
+  try {
+    const page = await admin.auth().listUsers(100, typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined);
+    const users = await Promise.all(page.users.map(async u => {
+      const stored = (await db.ref(`userRoles/${u.uid}`).get()).val();
+      return {uid:u.uid,email:u.email || '',role:stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored) || 'Farm Worker',disabled:u.disabled};
+    }));
+    res.set('Cache-Control','no-store').json({users,nextPageToken:page.pageToken || null});
+  } catch (err) { res.status(500).json({error:'Could not load accounts.'}); }
+});
+app.put('/api/admin/users/:uid/role', ...protectedApi, requireAdmin, async (req,res) => {
+  const uid = req.params.uid;
+  const nextRole = normalizeRole(req.body?.role);
+  if (!req.is('application/json') || !nextRole || !uid || uid.length > 128 || /[.#$\[\]\/]/.test(uid)) return res.status(400).json({error:'Invalid account or role.'});
+  if (uid === req.user.uid) return res.status(403).json({error:'You cannot change your own role.'});
+  try {
+    const target = await admin.auth().getUser(uid);
+    if (target.disabled) return res.status(409).json({error:'Disabled accounts cannot be assigned roles here.'});
+    const ref = db.ref(`userRoles/${uid}`);
+    // Existing administrators are protected from demotion, including legacy roles.
+    const result = await ref.transaction(old => {
+      if (old === 'Admin' || old === 'Farm Owner/Admin') return;
+      return nextRole;
+    });
+    if (!result.committed) return res.status(409).json({error:'Existing administrator roles are protected.'});
+    let warning = '';
+    try { await writeActivity(req,'Changed user role','User management',{targetUid:uid,targetEmail:target.email || '',role:nextRole}); }
+    catch (_) { warning = ' Role saved, but activity logging failed.'; }
+    try { await admin.auth().revokeRefreshTokens(uid); }
+    catch (_) { warning += ' Session revocation failed; ask the user to sign out and back in.'; }
+    res.json({message:'Role saved. The user should sign in again.' + warning});
+  } catch (err) { res.status(500).json({error:'Could not assign role. Refresh the account list to verify the current role.'}); }
+});
+// Account removal is restricted to administrators; historical records are retained.
+app.delete('/api/admin/users/:uid', ...protectedApi, requireAdmin, async (req,res)=>{
+  const uid=req.params.uid;
+  if(!uid || uid.length>128 || /[.#$\[\]\/]/.test(uid) || uid===req.user.uid) return res.status(400).json({error:'Invalid or protected account.'});
+  try {
+    const roleRef=db.ref('userRoles/'+uid);
+    const stored=(await roleRef.get()).val();
+    if(stored==='Admin'||stored==='Farm Owner/Admin') return res.status(403).json({error:'Administrator accounts are protected.'});
+    let target; try {target=await admin.auth().getUser(uid);} catch(e){if(e.code!=='auth/user-not-found')throw e;}
+    if(target){await admin.auth().updateUser(uid,{disabled:true});await admin.auth().revokeRefreshTokens(uid);}
+    const schedules=await db.ref(paths.schedules).get();
+    const updates={['userRoles/'+uid]:null,['notificationDevices/'+uid]:null};
+    schedules.forEach(child=>{const item=child.val();if(item?.createdBy===uid&&!item.archived)updates[paths.schedules+'/'+child.key]=null;});
+    await db.ref().update(updates);
+    if(target)await admin.auth().deleteUser(uid);
+    try{await writeActivity(req,'Deleted account','User management',{targetUid:uid,targetEmail:target?.email||''});}catch(e){console.error('Account deletion audit failed',e.message);}
+    res.json({message:'Account and active schedules removed. Historical records retained.'});
+  }catch(e){res.status(500).json({error:'Deletion not fully confirmed. Account may be disabled; refresh and retry cleanup.'});}
+});
+function normalizeRole(value) {
+  return ['Farm Owner', 'Farm Worker', 'Admin'].includes(value) ? value : null;
+}
+function authMessage(code) {
+  const messages = { EMAIL_NOT_FOUND: 'No account was found for that email.', INVALID_PASSWORD: 'The password is incorrect.', INVALID_LOGIN_CREDENTIALS: 'The email or password is incorrect.', EMAIL_EXISTS: 'An account already exists for that email.', WEAK_PASSWORD: 'Choose a stronger password with at least 6 characters.', INVALID_EMAIL: 'Enter a valid email address.', TOO_MANY_ATTEMPTS_TRY_LATER: 'Too many attempts. Please try again later.' };
+  return messages[code] || 'Authentication failed. Check your details and Firebase Authentication settings.';
+}
+// ESP32 main-container feed stock readings (calibrated kilograms only).
+app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
+  if (!deviceAuthorized(req, res)) return;
+  try {
+    const body = req.body || {};
+    const deviceId = String(body.deviceId || '').trim();
+    if (deviceId !== (process.env.ESP32_DEVICE_ID || 'hog-controller-01')) {
+      return res.status(403).json({ error: 'Unrecognized device ID.' });
+    }
+    // Reject missing, null, string and non-finite sensor values.
+    const weightKg = body.weightKg;
+    const capacityKg = body.capacityKg;
+    if (typeof weightKg !== 'number' || !Number.isFinite(weightKg) ||
+        typeof capacityKg !== 'number' || !Number.isFinite(capacityKg) ||
+        capacityKg <= 0 || capacityKg > 1000 || weightKg < 0 || weightKg > capacityKg * 1.2) {
+      return res.status(400).json({ error: 'Invalid calibrated stock weight or capacity.' });
+    }
+    const percentage = Number(Math.min(100, (weightKg / capacityKg) * 100).toFixed(1));
+    const threshold = Number(process.env.LOW_FEED_THRESHOLD_PERCENT);
+    const lowThreshold = Number.isFinite(threshold) && threshold >= 0 && threshold <= 100 ? threshold : 20;
+    const stock = {
+      deviceId,
+      weightKg: Number(weightKg.toFixed(3)),
+      capacityKg: Number(capacityKg.toFixed(3)),
+      percentage,
+      status: percentage <= lowThreshold ? 'LOW' : 'NORMAL',
+      source: 'ESP32_HX711',
+      updatedAt: new Date().toISOString()
+    };
+    await db.ref(paths.stock).set(stock);
+    return res.json({ ok: true, feedStock: stock });
+  } catch (err) {
+    console.error('[FEED STOCK ERROR]', err);
+    return res.status(500).json({ error: 'Could not save feed stock.' });
+  }
+});
+
+app.get('/api/summary', ...protectedApi, async (req, res) => {
+  try {
+    const [recordsRaw, stockRaw, deviceRaw, anomaliesRaw, traysRaw, schedulesRaw] = await Promise.all([
+      read('records'), read('stock'), read('device'), read('anomalies'), read('trays'), read('schedules')
+    ]);
+    const records = objectValues(recordsRaw);
+    const anomalies = objectValues(anomaliesRaw);
+    const stockObj = stockRaw && typeof stockRaw === 'object' ? stockRaw : { level: stockRaw };
+    const stockPercent = numeric(pick(stockObj, ['percentage', 'percent', 'levelPercent', 'level_percentage']));
+    const device = liveDeviceStatus(deviceRaw);
+    const today = new Date().toISOString().slice(0, 10);
+    const todayRecords = records.filter(r => String(pick(r, ['timestamp', 'createdAt', 'date', 'time']) || '').slice(0, 10) === today);
+    const feedToday = todayRecords.reduce((sum, r) => sum + (r.estimated===true ? 0 : (numeric(pick(r, ['dispensedWeightKg', 'dispensedKg', 'amountKg', 'weightKg', 'amount', 'weight'])) || 0)), 0);
+    res.set('Cache-Control', 'no-store');
+    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= (numeric(process.env.LOW_FEED_THRESHOLD_PERCENT) ?? 20) }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
+  } catch (err) { res.status(500).json({ error: 'Could not read dashboard data.', detail: err.message }); }
+});
+app.get('/api/feeding-records', ...protectedApi, ownerOrAdmin, async (req, res) => {
+  try {
+    const rows = objectValues(await read('records')).sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||'')));
+    res.json({ records: rows });
+  } catch (err) { res.status(500).json({ error: 'Could not read feeding records.', detail: err.message }); }
+});
+app.get('/api/schedules', ...protectedApi, async (req, res) => {
+  try { res.json({ schedules: objectValues(await read('schedules')).filter(x=>!x.archived && x.createdBy === req.user.uid) }); }
+  catch (err) { res.status(500).json({ error: 'Could not read schedules.', detail: err.message }); }
+});
+// Historical one-time schedules remain archived after dispatch, not deleted.
+// Read-only endpoint: keeps existing /api/schedules behavior unchanged.
+app.get('/api/schedules/history', ...protectedApi, async (req, res) => {
+  try {
+    const schedules = objectValues(await read('schedules'))
+      .filter(x => x.createdBy === req.user.uid)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    res.json({ schedules });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not read schedule history.' });
+  }
+});
+
+app.get('/api/activity', ...protectedApi, ownerOrAdmin, async (_req, res) => {
+  try {
+    const raw = await db.ref(paths.audit).get().then(s => s.val());
+    const rows = Object.entries(raw || {}).filter(([,item])=>item && typeof item==='object').map(([id,item])=>({...item,id}));
+    rows.sort((a,b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+    res.json({ activity: rows.slice(0, 100), totalCount: rows.length });
+  } catch (err) { res.status(500).json({ error: 'Could not read user activity.', detail: err.message }); }
+});
+// Any authenticated user with a valid shared role may clear the shared activity feed for everyone.
+app.delete('/api/activity', ...protectedApi, adminOnly, async (_req, res) => {
+  try {
+    await db.ref(paths.audit).remove();
+    res.json({ ok: true, totalCount: 0 });
+  } catch (err) { res.status(500).json({ error: 'Could not clear shared activity.', detail: err.message }); }
+});
+// Delete only explicitly selected shared activity records; never clear the entire audit log.
+app.post('/api/activity/delete-selected', ...protectedApi, adminOnly, async (req, res) => {
+  try {
+    const ids = req.body?.ids;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+        ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) ||
+        new Set(ids).size !== ids.length) {
+      return res.status(400).json({ error: 'Provide 1–100 unique valid activity IDs.' });
+    }
+    const auditRef = db.ref(paths.audit);
+    const snapshot = await auditRef.get();
+    const existing = snapshot.val();
+    if (!existing || typeof existing !== 'object') {
+      return res.status(404).json({ error: 'No shared activity records found.' });
+    }
+    const missing = ids.filter(id => !Object.prototype.hasOwnProperty.call(existing, id) || existing[id] === null);
+    if (missing.length) {
+      return res.status(409).json({ error: 'Some selected activities are no longer available. Refresh and select them again.' });
+    }
+    await auditRef.update(Object.fromEntries(ids.map(id => [id, null])));
+    res.json({ ok: true, deletedCount: ids.length });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not delete selected activities.', detail: err.message });
+  }
+});
+// Capability handshake prevents old servers from silently saving only one of three meals.
+app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
+  res.json({ groupedWeeklyMeals: true, version: 2 });
+});
+// Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
+app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
+  try {
+    const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
+    if (!['once','weekly'].includes(mode)) return res.status(400).json({error:'Choose one-time or weekly schedule.'});
+    if (mode==='once' && (!/^\d{4}-\d{2}-\d{2}$/.test(String(date||'')) || !Number.isFinite(Date.parse(date+'T00:00:00Z')))) return res.status(400).json({error:'Select a valid one-time date.'});
+    if (mode==='weekly' && (!Array.isArray(days) || !days.length)) return res.status(400).json({error:'Select at least one weekday.'});
+    const validTime = t => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+    const meals = mode==='weekly' && Array.isArray(requestedMeals) ? requestedMeals : null;
+    if (meals && (meals.length!==3 || meals.some(m=>!m || !['morning','noon','afternoon'].includes(m.meal) || !validTime(m.time)) || new Set(meals.map(m=>m.meal)).size!==3 || new Set(meals.map(m=>m.time)).size!==3)) return res.status(400).json({error:'Enter three distinct meal times for morning, noon, and afternoon.'});
+    if (!meals && !validTime(time)) return res.status(400).json({ error: 'Enter a valid feeding time.' });
+    const amount = numeric(amountKg);
+    if (amount === null || (amount < 0.1 || amount > 4)) return res.status(400).json({ error: 'Enter a positive target feed amount in kilograms.' });
+    const actorName = req.user.name || req.user.displayName || (req.user.email ? req.user.email.split('@')[0] : 'User');
+    const ref = db.ref(paths.schedules).push();
+    const schedule = { mode, date:mode==='once'?date:null, meal:meals?'grouped':meal, meals:meals||null, archived:false, time:meals?null:time, pen: ['1','2','3'].includes(String(pen)) ? String(pen) : '1', amountKg: amount, enabled: Boolean(enabled), days: Array.isArray(days) ? days : [], createdAt: new Date().toISOString(), createdBy: req.user.uid, createdByName: actorName, createdByEmail: req.user.email || '', createdByRole: req.userRole };
+    await ref.set(schedule);
+    await writeActivity(req, 'Created schedule', `Hog Pen ${schedule.pen}`, { scheduleId: ref.key, time:meals?meals.map(m=>m.time).join(', '):time, amountKg: amount, days: schedule.days });
+    res.status(201).json({ id: ref.key, ...schedule });
+  } catch (err) { res.status(500).json({ error: 'Could not save the schedule.', detail: err.message }); }
+});
+app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
+  try {
+    const ref = db.ref(`${paths.schedules}/${req.params.id}`);
+    const snap = await ref.get();
+    if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
+    if (snap.val().createdBy !== req.user.uid) return res.status(403).json({ error: 'You can only manage schedules created by your account.' });
+    const allowed = {};
+    if (typeof req.body.enabled === 'boolean') allowed.enabled = req.body.enabled;
+    if (req.body.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.time)) allowed.time = req.body.time;
+    if (req.body.pen !== undefined && ['1','2','3'].includes(String(req.body.pen))) allowed.pen = String(req.body.pen);
+    if (req.body.amountKg !== undefined && numeric(req.body.amountKg) > 0) allowed.amountKg = numeric(req.body.amountKg);
+    if (!Object.keys(allowed).length) return res.status(400).json({ error: 'No valid schedule changes were supplied.' });
+    await ref.update({ ...allowed, updatedAt: new Date().toISOString(), updatedBy: req.user.uid, updatedByName: req.user.name || req.user.displayName || req.user.email || 'User', updatedByRole: req.userRole });
+    await writeActivity(req, 'Updated schedule', `Hog Pen ${allowed.pen || snap.val().pen || '—'}`, { scheduleId: req.params.id, changes: allowed });
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: 'Could not update the schedule.', detail: err.message }); }
+});
+app.delete('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
+  try {
+    const ref = db.ref(`${paths.schedules}/${req.params.id}`);
+    const snap = await ref.get();
+    if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
+    if (snap.val().createdBy !== req.user.uid) return res.status(403).json({ error: 'You can only manage schedules created by your account.' });
+    const previous = snap.val();
+    await ref.remove();
+    await writeActivity(req, 'Deleted schedule', `Hog Pen ${previous.pen || '—'}`, { scheduleId: req.params.id, time: previous.time || '', amountKg: previous.amountKg ?? null });
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: 'Could not delete the schedule.', detail: err.message }); }
+});
+app.get('/api/alerts', ...protectedApi, async (_req, res) => {
+  try {
+    const [anomalies, notifications] = await Promise.all([read('anomalies'), read('notifications')]);
+    const all = [...objectValues(anomalies).map(x => ({ ...x, source: 'anomaly' })), ...objectValues(notifications).map(x => ({ ...x, source: 'notification' }))];
+    all.sort((a,b) => String(pick(b,['timestamp','createdAt','time'])||'').localeCompare(String(pick(a,['timestamp','createdAt','time'])||'')));
+    res.json({ alerts: all });
+  } catch (err) { res.status(500).json({ error: 'Could not read alerts.', detail: err.message }); }
+});
+app.post('/api/notifications', ...protectedApi, ownerOrAdmin, async (req, res) => {
+  try {
+    const { title, message, type = 'info' } = req.body || {};
+    if (!title?.trim() || !message?.trim()) return res.status(400).json({ error: 'Enter a title and message.' });
+    const ref = db.ref(paths.notifications).push();
+    const item = { title: title.trim(), message: message.trim(), type, timestamp: new Date().toISOString(), createdBy: req.user.uid };
+    await ref.set(item);
+    res.status(201).json({ id: ref.key, ...item });
+  } catch (err) { res.status(500).json({ error: 'Could not save notification.', detail: err.message }); }
+});
+// Admin-only device configuration and maintenance request queue.
+app.get('/api/device-config', ...protectedApi, requireAdmin, async (_req, res) => {
+  try {
+    const [configSnap, statusSnap, commandsSnap] = await Promise.all([
+      db.ref(paths.deviceConfig).get(), db.ref(paths.device).get(), db.ref(paths.commands).get()
+    ]);
+    const config = configSnap.val() || {};
+    const status = statusSnap.val() || {};
+    const commands = objectValues(commandsSnap.val()).filter(c => ['request_status','reconnect_wifi','restart_device'].includes(c.type)).sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).slice(0,20);
+    res.set('Cache-Control', 'no-store');
+    res.json({ config, deviceStatus: liveDeviceStatus(status), commands, paths: { deviceStatus: paths.device, deviceConfig: paths.deviceConfig, commands: paths.commands } });
+  } catch (err) { res.status(500).json({ error: 'Could not load device configuration.', detail: err.message }); }
+});
+app.put('/api/device-config', ...protectedApi, requireAdmin, async (req, res) => {
+  try {
+    const deviceName = String(req.body?.deviceName || '').trim();
+    const deviceId = String(req.body?.deviceId || '').trim();
+    const lowFeedThresholdPercent = numeric(req.body?.lowFeedThresholdPercent);
+    const statusReportIntervalSeconds = numeric(req.body?.statusReportIntervalSeconds);
+    if (!deviceName || deviceName.length > 80) return res.status(400).json({ error: 'Device name is required and must be 80 characters or fewer.' });
+    if (!/^[A-Za-z0-9_-]{2,80}$/.test(deviceId)) return res.status(400).json({ error: 'Device identifier must be 2–80 letters, numbers, underscores, or hyphens.' });
+    if (lowFeedThresholdPercent === null || lowFeedThresholdPercent < 1 || lowFeedThresholdPercent > 100) return res.status(400).json({ error: 'Low feed threshold must be between 1 and 100 percent.' });
+    if (statusReportIntervalSeconds === null || statusReportIntervalSeconds < 10 || statusReportIntervalSeconds > 3600) return res.status(400).json({ error: 'Status reporting interval must be between 10 and 3600 seconds.' });
+    const previous = (await db.ref(paths.deviceConfig).get()).val() || {};
+    const config = { deviceName, deviceId, lowFeedThresholdPercent, statusReportIntervalSeconds, updatedAt: new Date().toISOString(), updatedBy: req.user.uid, updatedByName: req.user.name || req.user.displayName || req.user.email || 'Admin' };
+    await db.ref(paths.deviceConfig).set(config);
+    await writeActivity(req, 'Updated device configuration', deviceId, { previous, settings: { deviceName, deviceId, lowFeedThresholdPercent, statusReportIntervalSeconds } });
+    res.json({ ok: true, config, note: 'Saved desired configuration; ESP32 firmware must read this path to apply it.' });
+  } catch (err) { res.status(500).json({ error: 'Could not save device configuration.', detail: err.message }); }
+});
+app.post('/api/device-commands', ...protectedApi, requireAdmin, async (req, res) => {
+  try {
+    const allowed = new Set(['request_status','reconnect_wifi','restart_device']);
+    const type = String(req.body?.type || '');
+    if (!allowed.has(type)) return res.status(400).json({ error: 'Unsupported device maintenance request.' });
+    const ref = db.ref(paths.commands).push();
+    const command = { type, status: 'pending', createdAt: new Date().toISOString(), createdBy: req.user.uid, createdByName: req.user.name || req.user.displayName || req.user.email || 'Admin', createdByEmail: req.user.email || '', createdByRole: 'Admin', note: 'Requires ESP32 firmware support and acknowledgement.' };
+    await ref.set(command);
+    await writeActivity(req, `Queued device request: ${type}`, paths.device, { commandId: ref.key, type });
+    res.status(201).json({ id: ref.key, ...command, note: 'Request queued. It will not execute unless the ESP32 firmware listens to the command path and handles this command type.' });
+  } catch (err) { res.status(500).json({ error: 'Could not queue device request.', detail: err.message }); }
+});
+app.post('/api/commands/dispense', ...protectedApi, requireOwnerAdmin, async (req, res) => {
+  try {
+    if (process.env.ENABLE_REMOTE_DISPENSE !== 'true') return res.status(403).json({ error: 'Remote dispensing is disabled. Enable it only after confirming that the ESP32 firmware safely listens for commands.' });
+    const amountKg = numeric(req.body?.amountKg);
+    if (amountKg === null || amountKg <= 0) return res.status(400).json({ error: 'Enter a valid target feed amount in kilograms.' });
+    const ref = db.ref(paths.commands).push();
+    const command = { type: 'dispense', amountKg, status: 'pending', createdAt: new Date().toISOString(), createdBy: req.user.uid };
+    await ref.set(command);
+    res.status(201).json({ id: ref.key, ...command, note: 'The firmware must poll or subscribe to this command path for the feeder to execute it.' });
+  } catch (err) { res.status(500).json({ error: 'Could not create the command.', detail: err.message }); }
+});
+// Website -> Node.js -> Firebase command queue -> ESP32 controller.
+// One active/pending command at a time. Commands expire rather than run later unexpectedly.
+function deviceAuthorized(req, res) {
+  const token = process.env.ESP32_SYNC_TOKEN;
+  if (!token || token.length < 24) { res.status(503).json({error:'Device token not configured'}); return false; }
+  if (!safeTokenMatch(req.get('x-device-token') || '', token)) { res.status(401).json({error:'Invalid device token'}); return false; }
+  return true;
+}
+app.post('/api/feeding-assignments', ...protectedApi, requireOwnerAdmin, async (req,res) => {
+  try {
+    if (process.env.ENABLE_REMOTE_DISPENSE !== 'true')
+      return res.status(403).json({error:'Remote dispensing disabled. Set ENABLE_REMOTE_DISPENSE=true only after hardware safety checks.'});
+    const items = req.body?.assignments;
+    if (!Array.isArray(items) || items.length !== 3)
+      return res.status(400).json({error:'Supply exactly three hog assignments.'});
+    const assignments = items.map((item,i) => ({
+      hog:i+1, enabled:item?.enabled === true, targetGrams:Number(item?.targetGrams)
+    }));
+    if (assignments.some(x=> !Number.isInteger(x.targetGrams) || (x.enabled && (x.targetGrams < 100 || x.targetGrams > 4000)) || (!x.enabled && x.targetGrams !== 0)))
+      return res.status(400).json({error:'Enabled hogs require 100–4000 grams; disabled hogs require 0 grams.'});
+    if (!assignments.some(x=>x.enabled)) return res.status(400).json({error:'Select at least one hog.'});
+    const all = (await db.ref(paths.commands).get()).val() || {};
+    const waitMs = cooldownRemaining(all);
+    if (waitMs) return res.status(429).json({error:'Feeder cooling down after previous result',retryAfterMs:waitMs});
+    if (Object.values(all).some(x=>x.type==='feeding_assignment' && (x.status==='claimed' || (x.status==='pending' && Date.parse(x.expiresAt)>Date.now()))))
+      return res.status(409).json({error:'Another feeding command is pending or running.'});
+    const ref=db.ref(paths.commands).push();
+    const command={type:'feeding_assignment',assignments,status:'pending',createdAt:new Date().toISOString(),
+      expiresAt:new Date(Date.now()+30000).toISOString(),createdBy:req.user.uid};
+    await ref.set(command);
+    await writeActivity(req,'Queued feeding assignment',ref.key,{assignments});
+    res.status(201).json({ok:true,id:ref.key,command});
+  } catch(e){res.status(500).json({error:e.message});}
+});
+// Schedule dispatcher: the website stores plans, but ESP32 only executes feeding_assignment commands.
+// IMPORTANT: matches the current minute only; missed schedules are NOT replayed automatically.
+// This dispatcher bridges those two flows. Disabled by default until weighing/gates are calibrated.
+const SCHEDULE_TZ = process.env.FEEDING_TIME_ZONE || 'Asia/Manila';
+const AUTO_SCHEDULE_ENABLED = process.env.ENABLE_SCHEDULED_FEEDING === 'true';
+const weekdayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+function scheduleClock(now = new Date()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone:SCHEDULE_TZ,year:'numeric',month:'2-digit',day:'2-digit',
+    weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+  }).formatToParts(now).filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
+  return { day:parts.weekday, time:`${parts.hour}:${parts.minute}`,
+    date:`${parts.year}${parts.month}${parts.day}`, isoDate:`${parts.year}-${parts.month}-${parts.day}` };
+}
+function scheduleDaysMatch(days, day) {
+  if (!Array.isArray(days) || !days.length) return false; // Never guess that empty days means daily.
+  return days.some(x=>String(x).trim().slice(0,3).toLowerCase()===day.toLowerCase());
+}
+// Expired pending commands are terminal: never replay them automatically.
+// A claimed command may have already dispensed feed, so it must be resolved
+// by a device result or investigated manually rather than automatically retried.
+const SCHEDULE_TICK_MS = 5000;
+const FEEDING_COOLDOWN_MS = 30000;
+function cooldownRemaining(commands, now = Date.now()) {
+  const finished = Object.values(commands || {}).filter(c => c?.type === 'feeding_assignment' && ['completed','failed'].includes(c.status)).map(c => Date.parse(c.finishedAt || '')).filter(Number.isFinite);
+  return finished.length ? Math.max(0, FEEDING_COOLDOWN_MS - (now - Math.max(...finished))) : 0;
+}
+
+let scheduleDispatchBusy = false;
+let lastScheduleClock = '';
+async function expirePendingFeedings() {
+  const all = (await db.ref(paths.commands).get()).val() || {};
+  let expiredCount = 0;
+  for (const [id, cmd] of Object.entries(all)) {
+    if (cmd?.type !== 'feeding_assignment' || cmd.status !== 'pending') continue;
+    const deadline = Date.parse(cmd.expiresAt || '');
+    if (Number.isFinite(deadline) && deadline > Date.now()) continue;
+    const ref = db.ref(`${paths.commands}/${id}`);
+    // Do not expire a command whose device claim has already begun.
+    const latest = (await ref.get()).val();
+    if (!latest || latest.status !== 'pending' || latest.claim) continue;
+    if (Date.parse(latest.expiresAt || '') > Date.now()) continue;
+    await ref.update({ status: 'expired',
+      deviceNote: 'Not claimed before expiry; no automatic retry',
+      finishedAt: new Date().toISOString() });
+    expiredCount++;
+  }
+  if (expiredCount) console.log(`[SCHEDULE] Marked ${expiredCount} expired pending command(s)`);
+  return all;
+}
+async function dispatchScheduledFeedings() {
+  if (!firebaseReady || !db || scheduleDispatchBusy) return;
+  scheduleDispatchBusy = true;
+  try {
+    // Run cleanup even when there are no schedules due.
+    await expirePendingFeedings();
+    if (!AUTO_SCHEDULE_ENABLED) return;
+    const clock = scheduleClock();
+    const clockKey = `${clock.isoDate} ${clock.time}`;
+    const schedules = (await db.ref(paths.schedules).get()).val() || {};
+    const due = [];
+    for (const [id, x] of Object.entries(schedules)) {
+      if (!x || x.enabled !== true || x.archived) continue;
+      const dayMatches = x.mode === 'once'
+        ? x.date === clock.isoDate
+        : scheduleDaysMatch(x.days, clock.day);
+      if (!dayMatches) continue;
+      if (x.mode === 'weekly' && Array.isArray(x.meals) && x.meals.length) {
+        for (const m of x.meals) if (m.time === clock.time) due.push([id, x, m.meal]);
+      } else if (x.time === clock.time) due.push([id, x, x.meal || 'custom']);
+    }
+    if (!due.length) return;
+    const commands = (await db.ref(paths.commands).get()).val() || {};
+    const remainingCooldown = cooldownRemaining(commands);
+    if (remainingCooldown) {
+      if (lastScheduleClock !== clockKey) console.warn(`[SCHEDULE] Cooldown active: ${remainingCooldown}ms; due schedules will not be replayed`);
+      lastScheduleClock = clockKey;
+      return;
+    }
+    const active = Object.entries(commands).filter(([, c]) => c?.type === 'feeding_assignment' &&
+      (c.status === 'claimed' || (c.status === 'pending' && Date.parse(c.expiresAt) > Date.now())));
+    if (active.length) {
+      if (lastScheduleClock !== clockKey) {
+        console.warn('[SCHEDULE] Due feeding blocked by active command(s):',
+          active.map(([id,c]) => ({ id, status:c.status, claimedAt:c.claimedAt || null,
+            expiresAt:c.expiresAt || null,
+            expired: Number.isFinite(Date.parse(c.expiresAt)) && Date.parse(c.expiresAt) <= Date.now() })));
+        console.warn('[SCHEDULE] A claimed command may already have dispensed feed. Verify physically and reconcile manually; never replay automatically.');
+      }
+      lastScheduleClock = clockKey;
+      return;
+    }
+    lastScheduleClock = clockKey;
+    const assignments = [1,2,3].map(hog=>({hog,enabled:false,targetGrams:0}));
+    const scheduleIds=[];
+    for(const [id,x] of due) {
+      const pen=Number(x.pen), grams=Math.round(Number(x.amountKg)*1000);
+      if(![1,2,3].includes(pen) || !Number.isInteger(grams) || grams<100 || grams>4000) {
+        console.warn('[SCHEDULE] Invalid schedule; group blocked',id);return;
+      }
+      if(assignments[pen-1].enabled) {
+        console.warn('[SCHEDULE] Multiple due schedules for same hog; group blocked',pen);return;
+      }
+      assignments[pen-1]={hog:pen,enabled:true,targetGrams:grams};
+      scheduleIds.push(id);
+    }
+    // Stable per-minute ID prevents duplicate commands after server restart.
+    const commandId=`sch_group_${clock.date}_${clock.time.replace(':','')}`;
+    const ref=db.ref(`${paths.commands}/${commandId}`);
+    const command={type:'feeding_assignment',source:'schedule',scheduleIds,
+      assignments,status:'pending',createdAt:new Date().toISOString(),
+      expiresAt:new Date(Date.now()+120000).toISOString(),createdBy:'system-scheduler'};
+    const tx=await ref.transaction(old=>old===null?command:undefined,undefined,false);
+    if(tx.committed) {
+      console.log('[SCHEDULE] Queued synchronized group',commandId,JSON.stringify(assignments));
+      for(const [id,x] of due) if(x.mode==='once') await db.ref(`${paths.schedules}/${id}`).update({
+        archived:true,archivedAt:new Date().toISOString(),archiveReason:'attempt_queued',commandId
+      });
+    }
+  } catch (err) {
+    console.error('[SCHEDULE] Dispatcher failed:', err.message);
+  } finally { scheduleDispatchBusy = false; }
+}
+setInterval(dispatchScheduledFeedings, SCHEDULE_TICK_MS);
+console.log(`[SCHEDULE] Dispatcher ${AUTO_SCHEDULE_ENABLED ? 'ENABLED' : 'DISABLED'} timezone=${SCHEDULE_TZ}`);
+app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
+  if (!deviceAuthorized(req, res)) return;
+  try {
+    const deviceId = String(req.query.deviceId || '');
+    const expectedId = process.env.ESP32_DEVICE_ID || 'hog-controller-01';
+    if (deviceId !== expectedId) {
+      console.warn('[FEED] Device ID mismatch:', deviceId);
+      return res.status(403).json({
+        error: 'Device ID mismatch'
+      });
+    }
+    const all = (await db.ref(paths.commands).get()).val() || {};
+    const now = Date.now();
+    const remainingCooldown = cooldownRemaining(all, now);
+    if (remainingCooldown) return res.json({command:null,cooldownRemainingMs:remainingCooldown});
+    const feedingCommands = Object.entries(all)
+      .filter(([, cmd]) => cmd?.type === 'feeding_assignment');
+    const eligible = feedingCommands
+      .filter(([, cmd]) =>
+        cmd.status === 'pending' &&
+        Number.isFinite(Date.parse(cmd.expiresAt)) &&
+        Date.parse(cmd.expiresAt) > now
+      )
+      .sort((a, b) =>
+        String(a[1].createdAt).localeCompare(String(b[1].createdAt))
+      );
+    if (!eligible.length) {
+      const summary = feedingCommands.slice(-10).map(([id, cmd]) => ({
+        id,
+        status: cmd.status,
+        expiresAt: cmd.expiresAt,
+        expired: Number.isFinite(Date.parse(cmd.expiresAt))
+          ? Date.parse(cmd.expiresAt) <= now
+          : null
+      }));
+      if (summary.length && (Date.now() - (app.locals.lastNoCommandLog || 0) > 30000)) {
+        console.log('[FEED] No eligible command:', JSON.stringify(summary));
+        app.locals.lastNoCommandLog = Date.now();
+      }
+      return res.json({ command: null });
+    }
+    // DAGDAG NA DEBUG CODE
+    console.log('[FEED DEBUG] Pending commands:', eligible.length);
+    console.log('[FEED DEBUG] Claimed commands:',
+      feedingCommands
+        .filter(([, cmd]) => cmd.status === 'claimed')
+        .map(([id, cmd]) => ({
+          id,
+          claimedAt: cmd.claimedAt,
+          expiresAt: cmd.expiresAt
+        }))
+    );
+    const claimed = feedingCommands.find(([, cmd]) => cmd.status === 'claimed');
+    if (claimed) {
+      const [blockedId, blockedCmd] = claimed;
+      console.warn('[FEED] Claim blocked by unresolved command:', {
+        id: blockedId, claimedAt: blockedCmd.claimedAt || null,
+        expiresAt: blockedCmd.expiresAt || null,
+        expired: Number.isFinite(Date.parse(blockedCmd.expiresAt)) && Date.parse(blockedCmd.expiresAt) <= Date.now()
+      });
+      return res.json({ command: null });
+    }
+    const [id] = eligible[0];
+    const ref = db.ref(`${paths.commands}/${id}`);
+    // Firebase RTDB can invoke a parent-node transaction with a local null
+    // snapshot before the server's existing command arrives. Returning undefined
+    // at that point aborts the claim even though the command is valid.
+    // Claim an initially absent dedicated child instead; only one poller wins.
+    const claimRef = ref.child('claim');
+    const claimId = require('crypto').randomBytes(16).toString('hex');
+    const claimTx = await claimRef.transaction(current => current == null
+      ? { token: claimId, deviceId, startedAt: new Date().toISOString() }
+      : undefined, undefined, false);
+    if (!claimTx.committed || claimTx.snapshot.val()?.token !== claimId) {
+      console.warn('[FEED] Already reserved:', id);
+      return res.json({ command: null });
+    }
+    // Re-read after taking the exclusive claim. Never revive an expired,
+    // cancelled or already processed command.
+    const fresh = (await ref.get()).val();
+    if (!fresh || fresh.status !== 'pending' ||
+        !Number.isFinite(Date.parse(fresh.expiresAt)) ||
+        Date.parse(fresh.expiresAt) <= Date.now() ||
+        fresh.claim?.token !== claimId) {
+      console.warn('[FEED] Claim not deliverable:', id,
+        fresh?.status, fresh?.expiresAt);
+      // Keep the reservation for manual review rather than risking a duplicate.
+      return res.json({ command: null });
+    }
+    const claimedAt = new Date().toISOString();
+    await ref.update({ status: 'claimed', claimedAt, claimedBy: deviceId });
+    const claimedCommand = (await ref.get()).val();
+    console.log('[FEED] Command claimed:', id, 'by', deviceId);
+    return res.json({ command: { id, ...claimedCommand } });
+  } catch (err) {
+    console.error('[FEED] Command delivery error:', err);
+    return res.status(500).json({
+      error: 'Unable to retrieve feeding command'
+    });
+  }
+});
+// Live measured progress from the controller; never estimate movement from time alone.
+// Device-authenticated, hog-specific sensor and calibrated-backup notifications.
+app.post('/api/device/feeding-alert',requireFirebase,async(req,res)=>{
+  if(!deviceAuthorized(req,res))return;
+  try {
+    const id=String(req.body?.id||''), hog=Number(req.body?.hog);
+    const kind=String(req.body?.kind||'');
+    if(!/^[A-Za-z0-9_-]{8,100}$/.test(id) || ![1,2,3].includes(hog) ||
+       !['hx711_fault','backup_completed'].includes(kind))
+      return res.status(400).json({error:'Invalid feeding alert'});
+    if(String(req.body?.deviceId||'')!==(process.env.ESP32_DEVICE_ID||'hog-controller-01'))
+      return res.status(403).json({error:'Device mismatch'});
+    const cmd=(await db.ref(`${paths.commands}/${id}`).get()).val();
+    if(!cmd || cmd.type!=='feeding_assignment' || cmd.assignments?.[hog-1]?.enabled!==true)
+      return res.status(404).json({error:'Unknown Hog assignment'});
+    const key=`${id}_h${hog}_${kind}`;
+    const record={title:kind==='hx711_fault'?`HX711 ERROR - HOG ${hog}`:`BACKUP DISPENSING - HOG ${hog}`,
+      message:String(req.body?.message||'').slice(0,300),type:kind==='hx711_fault'?'warning':'info',
+      hog,commandId:id,kind,backup:req.body?.backup===true,
+      durationMs:Number(req.body?.durationMs)||0,estimatedGrams:Number(req.body?.estimatedGrams)||0,
+      timestamp:new Date().toISOString(),source:'esp32'};
+    await db.ref(`${paths.notifications}/${key}`).transaction(old=>old===null?record:undefined,undefined,false);
+    res.json({ok:true});
+  }catch(e){res.status(500).json({error:'Unable to store device alert'});}
+});
+app.post('/api/device/feeding-progress', requireFirebase, async (req,res)=>{
+  if(!deviceAuthorized(req,res)) return;
+  try {
+    const id=String(req.body?.id||'');
+    if(!/^[A-Za-z0-9_-]{8,100}$/.test(id)) return res.status(400).json({error:'Invalid command ID'});
+    const ref=db.ref(`${paths.commands}/${id}`);
+    const cmd=(await ref.get()).val();
+    if(!cmd || cmd.type!=='feeding_assignment' || cmd.status!=='claimed') return res.status(409).json({error:'No active claimed command'});
+    if(String(req.body?.deviceId||'')!==(process.env.ESP32_DEVICE_ID||'hog-controller-01')) return res.status(403).json({error:'Device mismatch'});
+    const hogs=req.body?.hogs;
+    if(!Array.isArray(hogs) || ![1,3].includes(hogs.length)) return res.status(400).json({error:'Expected Hog 1 state or three hog states'});
+    const now=new Date().toISOString();
+    const updates={};
+    for(let i=0;i<3;i++) {
+      const assigned=cmd.assignments?.[i];
+      const item=hogs.find(h=>Number(h?.hog)===i+1);
+      if(!assigned || !item) return res.status(400).json({error:'Expected all three Hog states'});
+      const grams=Number(item.grams);
+      if(!Number.isFinite(grams)||grams<0||grams>5500) return res.status(400).json({error:'Invalid grams'});
+      const enabled=assigned.enabled===true;
+      const target=enabled?Number(assigned.targetGrams):0;
+      const estimated=item.estimated===true || item.mode==='estimated_time_backup';
+      updates[`feedingStatus/hog${i+1}`]={hog:i+1,sessionId:id,deviceId:String(req.body.deviceId),
+        status:enabled?(item.active===true?'DISPENSING':'IN_PROGRESS'):'NOT_SCHEDULED',
+        actualGrams:estimated?null:Math.round(grams),estimatedGrams:estimated?Math.round(grams):null,
+        estimated,dispensingMode:estimated?'estimated_time_backup':'measured_hx711',
+        durationMs:Number.isFinite(Number(item.durationMs))?Number(item.durationMs):0,
+        targetGrams:target,percent:enabled?Math.min(100,Math.max(0,Math.round(100*grams/target))):0,
+        phase:String(req.body.phase||'').slice(0,24),updatedAt:now};
+    }
+    updates[`${paths.commands}/${id}/lastProgressAt`]=now;
+    await db.ref().update(updates);
+    res.json({ok:true});
+  } catch(e){res.status(500).json({error:e.message});}
+});
+app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
+  try {
+    const [commands, states] = await Promise.all([db.ref(paths.commands).get(),db.ref('feedingStatus').get()]);
+    const history=Object.entries(commands.val()||{}).filter(([,c])=>c?.type==='feeding_assignment')
+      .map(([id,c])=>({id,source:c.source||'manual',scheduleId:c.scheduleId||null,
+        createdAt:c.createdAt,claimedAt:c.claimedAt||null,finishedAt:c.finishedAt||null,
+        expiresAt:c.expiresAt||null,status:c.status,deviceNote:c.deviceNote||'',
+        assignments:c.assignments||[]}))
+      .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))).slice(0,25);
+    const now=Date.now();
+    for(const c of history) if(c.status==='pending' && Date.parse(c.expiresAt)<=now)c.status='expired';
+    const active=history.find(c=>c.status==='claimed')||null;
+    // Show the most recently created command as latest, not an older stuck claim.
+    // Keep active separately so the UI can still warn about unresolved feeding.
+    const latest=history[0]||null;
+    const raw=states.val()||{};
+    const hogs=[1,2,3].map(h=>{
+      const assignment=latest?.assignments?.[h-1];
+      const state=raw[`hog${h}`]||{};
+      const matching=latest && state.sessionId===latest.id;
+      const target=assignment?.enabled?Number(assignment.targetGrams):0;
+      const measured=matching?Number(state.actualGrams)||0:0;
+      const status=!latest?'IDLE':!assignment?.enabled?'NOT_SCHEDULED':
+        latest.status==='completed'?'COMPLETED':latest.status==='failed'?'FAILED':
+        latest.status==='claimed'?(matching?state.status:'CLAIMED'):
+        latest.status==='pending'?'PENDING':latest.status==='expired'?'EXPIRED':'IDLE';
+      return {hog:h,status,targetGrams:target,actualGrams:measured,
+        percent:target>0&&matching?Math.max(0,Math.min(100,Math.round(measured/target*100))):0,
+        updatedAt:matching?state.updatedAt:null};
+    });
+    res.json({schedulerEnabled:AUTO_SCHEDULE_ENABLED,timeZone:SCHEDULE_TZ,latest,active,history,hogs});
+  } catch(e){res.status(500).json({error:e.message});}
+});
+app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
+  if(!deviceAuthorized(req,res))return;
+  try{
+    const id=String(req.body?.id||'');
+    if(!/^[A-Za-z0-9_-]{8,100}$/.test(id))return res.status(400).json({error:'Invalid id'});
+    const ref=db.ref(`${paths.commands}/${id}`);
+    const current=(await ref.get()).val();
+    if(!current || current.type!=='feeding_assignment')return res.status(404).json({error:'Unknown command'});
+    if(current.status==='completed'||current.status==='failed')return res.json({ok:true});
+    if(current.status!=='claimed')return res.status(409).json({error:'Command not claimed'});
+    const result=String(req.body?.result||'failed');
+    if(!['completed','failed'].includes(result))return res.status(400).json({error:'Invalid result'});
+    await ref.update({status:result,finishedAt:new Date().toISOString(),deviceNote:String(req.body?.note||'').slice(0,120)});
+    res.json({ok:true});
+  }catch(e){res.status(500).json({error:e.message});}
+});
+// PIR monitoring: ESP32 reports events only after the relevant hog's feed release.
+// Motion is not proof of eating; timestamps/durations describe possible feeding activity.
+const PIR_EVENT_TYPES = new Set(['no_motion','motion_started','motion_ended','delayed_motion']);
+app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
+  if (!deviceAuthorized(req, res)) return;
+  try {
+    const e = req.body || {};
+    const deviceId = String(e.deviceId || '');
+    const hog = Number(e.hog);
+    const eventId = String(e.eventId || '');
+    const sessionId = String(e.sessionId || '');
+    const kind = String(e.kind || '');
+    const durationMs = e.durationMs == null ? null : Number(e.durationMs);
+    if (deviceId !== (process.env.ESP32_DEVICE_ID || 'hog-controller-01')) return res.status(403).json({error:'Device mismatch'});
+    if (![1,2,3].includes(hog) || !PIR_EVENT_TYPES.has(kind) ||
+        !/^[A-Za-z0-9_-]{8,100}$/.test(eventId) ||
+        !/^[A-Za-z0-9_-]{8,100}$/.test(sessionId) ||
+        (durationMs !== null && (!Number.isInteger(durationMs) || durationMs < 0 || durationMs > 86400000))) {
+      return res.status(400).json({error:'Invalid PIR event'});
+    }
+    if (kind === 'motion_ended' && durationMs === null) return res.status(400).json({error:'Activity duration required'});
+    const timestamp = new Date().toISOString();
+    const supplied = typeof e.timestamp === 'string' && Number.isFinite(Date.parse(e.timestamp)) ? e.timestamp : null;
+    const record = {eventId,sessionId,deviceId,hog,kind,timestamp:supplied || timestamp,
+      receivedAt:timestamp,timestampEstimated:!supplied,
+      ...(durationMs !== null ? {durationMs} : {}),
+      description:kind==='no_motion'?'No feeding-area motion after release':
+        kind==='delayed_motion'?'Motion detected after no-motion alert':
+        kind==='motion_started'?'Possible feeding-area activity started':'Possible feeding-area activity ended'};
+    const eventRef = db.ref(`pirActivity/${eventId}`);
+    const tx = await eventRef.transaction(old => old === null ? record : undefined, undefined, false);
+    if (!tx.committed) return res.json({ok:true,duplicate:true,eventId});
+    const updates = {};
+    updates[`pirStatus/hog${hog}`] = {hog,kind,sessionId,updatedAt:timestamp,
+      ...(durationMs !== null ? {durationMs} : {})};
+    if (kind === 'no_motion' || kind === 'delayed_motion') {
+      const title = kind === 'no_motion' ? `NO MOTION - HOG ${hog}` : `DELAYED MOTION - HOG ${hog}`;
+      const message = kind === 'no_motion'
+        ? `No motion detected in Hog ${hog} feeding area after feed release.`
+        : `Motion detected in Hog ${hog} feeding area after a no-motion alert.`;
+      updates[`${paths.anomalies}/pir_${eventId}`] = {
+        eventId,sessionId,deviceId,hog,rule:kind==='no_motion'?'pir_no_motion':'pir_delayed_motion',
+        title,message,type:kind==='no_motion'?'warning':'info',status:'Open',timestamp,source:'esp32-pir'
+      };
+    }
+    await db.ref().update(updates);
+    return res.json({ok:true,eventId});
+  } catch (err) {
+    console.error('PIR event failed:',err.message);
+    return res.status(500).json({error:'Could not save PIR event; retry with the same eventId'});
+  }
+});
+app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (_req, res) => {
+  console.log("PIR TEST RUNNING");
+  console.log('[PIR TEST] Updated endpoint reached');
+
+  try {
+    console.log('[PIR TEST] Reading pirActivity...');
+    const eventsSnap = await db.ref('pirActivity').get();
+
+    console.log('[PIR TEST] Reading pirStatus...');
+    const statusSnap = await db.ref('pirStatus').get();
+
+    console.log('[PIR TEST] Firebase reads successful');
+
+    const events = objectValues(eventsSnap.val())
+      .sort((a, b) =>
+        String(b.receivedAt || '').localeCompare(
+          String(a.receivedAt || '')
+        )
+      )
+      .slice(0, 200);
+
+    return res.json({
+      events,
+      hogs: statusSnap.val() || {},
+      generatedAt: new Date().toISOString()
+    });
+
+  } catch (err) {
+    console.error('[PIR ACTIVITY ERROR]', err);
+
+    return res.status(500).json({
+      error: 'Could not load PIR activity'
+    });
+  }
+});
+
+app.use(express.static(path.join(__dirname, 'public')));
+app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found.' }));
+const server = app.listen(PORT, () => console.log(`Enriquez Farm dashboard running at http\://localhost:${PORT}`));
+server.on('listening', () => { if (firebaseReady) require('./push-notifications')(admin, db, paths, liveDeviceStatus); });
+server.on('error', err => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`\nPort ${PORT} is already in use. Do not start a second server. In the other VS Code terminal press Ctrl+C, or find the PID with: netstat -ano | findstr :${PORT}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.error('Server failed to start:', err);
+  process.exitCode = 1;
+});

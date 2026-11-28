@@ -1,0 +1,1259 @@
+(async () => {
+  const root = document.getElementById('app');
+  let page = root.dataset.page;
+  let routeVersion = 0;
+  let loadingVersion = -1;
+  if(page==='device'){location.replace('/device-settings.html');return;}
+  let profileResponse;
+  let currentUser;
+  try {
+    profileResponse = await fetch('/api/me', { credentials: 'same-origin' });
+    if (!profileResponse.ok) { location.replace('/'); return; }
+    currentUser = await profileResponse.json();
+  } catch (_) { location.replace('/'); return; }
+  const role = currentUser.role || 'Farm Worker';
+  const canAdminister = ['Farm Owner', 'Admin', 'Farm Owner/Admin'].includes(role);
+  // Device configuration is intentionally restricted to the Admin role only.
+  const isDeviceAdmin = role === 'Admin';
+  const accessByRole = {
+    Admin: ['dashboard','anomaly','schedules','records','alerts','device-settings','settings'],
+    'Farm Owner': ['dashboard','anomaly','schedules','records','alerts','settings'],
+    'Farm Worker': ['dashboard','schedules','alerts','settings']
+  };
+  const allowedPages = accessByRole[role] || [];
+  const mayAccess = target => allowedPages.includes(target);
+  const pages = {
+    anomaly: ['Anomaly Detection', 'Monitor dispensing progress and rule-based alerts for all three hog feeding positions.', 'Monitoring'],
+    dashboard: ['Dashboard', 'A live overview of feeding operations and device connectivity.', 'Overview'],
+    schedules: ['Feeding Schedule', 'Manage the schedule stored for the connected feeding system.', 'Operations'],
+    records: ['Feeding Records', 'Review recorded feed dispensing events from the IoT device.', 'Monitoring'],
+    device: ['Device Status', 'View feeder connectivity, feed-stock readings, and measured tray data.', 'Monitoring'],
+    reports: ['Reports', 'Export feeding records and review system events.', 'Insights'],
+    alerts: ['Alerts & Notifications', 'Review automated rule-based events and farm announcements shared with the mobile app.', 'Monitoring'],
+    'device-settings': ['Device & Administration', 'Manage administrator-only device configuration, maintenance and user access.', 'Administration'],
+    settings: ['Settings', 'Manage your account, appearance and report preferences.', 'Account']
+  };
+  // Keep the Chrome tab title synchronized with the visible SPA page.
+  function syncBrowserTabTitle() {
+    const current = pages[page];
+    if (current) document.title = `${current[0]} · Enriquez Farm`;
+  }
+  syncBrowserTabTitle();
+  const nav = [
+    ['dashboard.html','Dashboard','◫'],['feeding-anomaly-status.html','Anomaly Detection','⚠'],['feeding-schedule.html','Feeding Schedule','◷'],['feed-consumption.html','Feeding Records','↗'],['mobile-app.html','Alerts & Notifications','♧'],['device-settings.html','Device & Administration','⚙'],['settings.html','Settings','⚙']
+  ];
+  root.innerHTML = `<div class="app-shell role-${String(role).toLowerCase().replace(/[^a-z]+/g,'-')}"><aside class="sidebar" id="sidebar"><button type="button" class="mobile-drawer-close" id="mobile-drawer-close" aria-label="Close navigation">×</button><a class="brand" href="/dashboard.html"><span class="brand-logo-frame"><img class="brand-logo" src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez Automated Feeder logo"></span><span><strong class="brand-name">ENRIQUEZ<span class="brand-spark">✦</span></strong><small class="brand-tagline">AUTOMATED FEEDER</small></span></a><div class="side-label">WORKSPACE</div><nav>${nav.map(([href,label,icon])=>`<a class="nav-link ${currentFile()===href?'active':''}" href="/${href}" title="${label}" aria-label="${label}"><span class="nav-icon">${icon}</span><span>${label}</span><span class="nav-tooltip" role="tooltip">${label}</span></a>`).join('')}</nav><div class="sidebar-bottom"><button id="logout" class="nav-link logout"><span class="nav-icon">↪</span><span>Sign out</span></button></div></aside><div class="mobile-scrim" id="scrim"></div><main class="main-area"><header class="topbar"><button class="icon-btn mobile-menu" id="menu-button" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation">☰</button><div class="breadcrumbs">Enriquez <span>/</span> ${escapeHtml(pages[page][0])}</div><div class="topbar-right"><button type="button" class="top-theme-toggle" id="top-theme-toggle" aria-label="Switch to dark mode" title="Switch color theme"><span class="theme-toggle-icon">☾</span><span class="theme-toggle-label">Dark</span></button><span class="live-badge"><i></i> LIVE SYSTEM</span><span class="user-role-pill" title="Signed-in account role">${escapeHtml(role)}</span></div></header><section class="page-content"><div class="page-heading"><div><div class="eyebrow">${pages[page][2]}</div><h1>${pages[page][0]}</h1><p>${pages[page][1]}</p></div><div class="heading-actions"><span id="last-updated" class="muted small-text">Waiting for device data…</span><button class="btn btn-light" id="refresh-btn">↻ Refresh</button></div></div><div id="page-message" class="notice hidden" role="status"></div><div id="page-body"></div></section><footer class="app-footer"><strong>© 2026 Enriquez Piggery Farm</strong><span>IoT-Based Automated Feeding &amp; Monitoring · All rights reserved.</span></footer></main></div>`;
+  const body = document.getElementById('page-body');
+  const applyTheme = theme => { document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'; };
+  const themeButton=document.getElementById('top-theme-toggle');
+  const syncThemeButton=()=>{
+    const dark=document.documentElement.dataset.theme==='dark';
+    themeButton.querySelector('.theme-toggle-icon').textContent=dark?'☀':'☾';
+    themeButton.querySelector('.theme-toggle-label').textContent=dark?'Light':'Dark';
+    themeButton.setAttribute('aria-label',dark?'Switch to light mode':'Switch to dark mode');
+    themeButton.setAttribute('aria-pressed',String(dark));
+    themeButton.title=dark?'Switch to light mode':'Switch to dark mode';
+  };
+  applyTheme(localStorage.getItem('enriquez-theme'));
+  syncThemeButton();
+  themeButton.onclick=()=>{
+    const next=document.documentElement.dataset.theme==='dark'?'light':'dark';
+    localStorage.setItem('enriquez-theme',next);applyTheme(next);syncThemeButton();
+    const choice=document.getElementById('theme-choice');if(choice)choice.value=next;
+  };
+  localStorage.removeItem('enriquez-compact'); // Retired visual preference; tables use standard spacing.
+  const message = (text, type='info') => { const el = document.getElementById('page-message'); el.className = `notice ${type}`; el.textContent = text; el.classList.remove('hidden'); };
+  const hideMessage = () => document.getElementById('page-message').classList.add('hidden');
+  function showAdminOnlyDialog(redirectAfterClose=false, restrictedPage="device-settings") {
+    document.getElementById('admin-only-dialog')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'admin-only-dialog';
+    overlay.className = 'permission-overlay';
+    overlay.setAttribute('role','presentation');
+    overlay.innerHTML = `<section class="permission-dialog" role="alertdialog" aria-modal="true" aria-labelledby="permission-title" aria-describedby="permission-description"><div class="permission-icon">🔒</div><h2 id="permission-title">Access restricted</h2><p id="permission-description">Your <strong>${escapeHtml(role)}</strong> role does not have permission to access <strong>${escapeHtml(pages[restrictedPage]?.[0] || "this page")}</strong>. Please contact your administrator if you need access.</p><div class="permission-actions"><button type="button" class="btn btn-primary" id="permission-ok">Understood</button></div></section>`;
+    document.body.appendChild(overlay);
+    const close = () => { overlay.remove(); if (redirectAfterClose) location.replace('/dashboard.html'); };
+    overlay.querySelector('#permission-ok').addEventListener('click', close);
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+    const onKey = e => { if(e.key === 'Escape' && document.getElementById('admin-only-dialog')) { document.removeEventListener('keydown', onKey); close(); } };
+    document.addEventListener('keydown', onKey);
+    overlay.querySelector('#permission-ok').focus();
+  }
+  const fmtDate = value => { if (!value) return '—'; const d = new Date(value); return Number.isNaN(d.getTime()) ? escapeHtml(value) : d.toLocaleString([], {timeZone:'Asia/Manila',year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:localStorage.getItem('enriquez-pref-time')!=='24'}); };
+  const val = (obj, keys) => { for (const k of keys) if (obj && obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k]; return null; };
+  const num = value => value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
+  const kg = value => { const n=num(value); return n===null?'—':`${n.toLocaleString(undefined,{maximumFractionDigits:3})} kg`; };
+  const statusBadge = (value) => { const text=String(value ?? 'Unknown'); const low=text.toLowerCase(); const type=/(online|active|complete|normal|ok|sent|enabled)/.test(low)?'good':/(low|warning|pending|offline|delayed)/.test(low)?'warn':/(critical|error|failed|anomaly|alert)/.test(low)?'bad':'neutral'; return `<span class="status-badge ${type}"><i></i>${escapeHtml(text)}</span>`; };
+  async function api(url, options={}) {
+    const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { 'Content-Type':'application/json', ...(options.headers||{}) } });
+    const data = await response.json().catch(()=>({}));
+    if (response.status===401) { location.replace('/'); throw new Error('Your session expired. Please sign in again.'); }
+    if (!response.ok) throw new Error(data.error || 'Request failed.');
+    return data;
+  }
+  function currentFile(){ return location.pathname.split('/').pop() || 'dashboard.html'; }
+  function escapeHtml(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function emptyState(title, detail) { return `<div class="empty-state"><div class="empty-icon">⌁</div><h3>${title}</h3><p>${detail}</p></div>`; }
+  function metric(label,value,sub,icon='•',kind='') { return `<article class="metric-card"><div class="metric-top"><span>${label}</span><span class="metric-icon ${kind}">${icon}</span></div><div class="metric-value">${value}</div><div class="metric-sub">${sub||'Based on the latest data received'}</div></article>`; }
+  function recordRows(records) {
+    if (!records.length) return `<tr><td colspan="5">No feeding records have been received from the device yet.</td></tr>`;
+    return records.map(r=>`<tr><td>${fmtDate(val(r,['timestamp','createdAt','date','time']))}</td><td>${escapeHtml(val(r,['tray','trayId','feeder','destination'])||'Feeder')}</td><td>${kg(val(r,['dispensedWeightKg','dispensedKg','amountKg','weightKg','amount','weight']))}</td><td>${escapeHtml(val(r,['targetWeightKg','targetKg','targetAmountKg'])===null?'—':kg(val(r,['targetWeightKg','targetKg','targetAmountKg'])))}</td><td>${statusBadge(val(r,['status','result'])||'Recorded')}</td></tr>`).join('');
+  }
+  function isScheduleActivity(a) {
+    const action = String(a.action || '').toLowerCase();
+    const entity = String(a.entity || '').toLowerCase();
+    return /schedule/.test(action) || (/hog pen/.test(entity) && /created|updated|deleted|paused|resumed|enabled/.test(action));
+  }
+  function activityList(items, emptyTitle='No activity recorded yet', emptyDetail='Actions made by shared users will appear here after they are recorded.') {
+    if (!items.length) return emptyState(emptyTitle, emptyDetail);
+    return `<div class="event-list">${items.slice(0,20).map(a=>`<div class="event-row"><span class="event-dot"></span><div><strong>${escapeHtml(a.actorName||a.actor?.name||a.createdByName||a.actorEmail||a.actor?.email||'Unknown user')} <small>· ${escapeHtml(a.actorRole||a.actor?.role||'Role unknown')}</small></strong><p>${escapeHtml(a.action||'Changed item')}${a.entity?' — '+escapeHtml(a.entity):''}</p><small>${escapeHtml(a.actorEmail||a.actor?.email||'')} · ${fmtDate(a.timestamp)}</small></div></div>`).join('')}</div>`;
+  }
+  async function renderAnomaly() {
+    const version = routeVersion;
+    const [statusResult, alertResult, pirResult] = await Promise.allSettled([api('/api/feeding-status'), api('/api/alerts'), api('/api/pir-activity')]);
+    if (version !== routeVersion) return;
+    if (statusResult.status !== 'fulfilled') throw statusResult.reason;
+    const data=statusResult.value;
+    const hogs=Array.isArray(data.hogs)?data.hogs:[];
+    const alertsAvailable=alertResult.status==='fulfilled';
+    const alerts=alertsAvailable&&Array.isArray(alertResult.value.alerts)?alertResult.value.alerts:[];
+    const pirAvailable=pirResult.status==='fulfilled';
+    const pirData=pirAvailable?pirResult.value:{};
+    const pirEvents=Array.isArray(pirData.events)?pirData.events:[];
+    const pirStatuses=pirData.hogs&&typeof pirData.hogs==='object'?pirData.hogs:{};
+    const pirLabels={no_motion:'No motion',delayed_motion:'Delayed motion',motion_started:'Motion detected',motion_ended:'Motion ended'};
+    const pirBadge=kind=>`<span class="status-badge ${kind==='no_motion'?'bad':kind==='delayed_motion'?'warn':kind==='motion_started'?'good':'neutral'}"><i></i>${escapeHtml(pirLabels[kind]||'Awaiting PIR data')}</span>`;
+    const pirDuration=ms=>Number.isFinite(Number(ms))&&Number(ms)>=0?`${Math.floor(Number(ms)/60000)}m ${Math.floor((Number(ms)%60000)/1000)}s`:'—';
+    const pirCards=[1,2,3].map(i=>{
+      const s=pirStatuses['hog'+i]||{};
+      const kind=String(s.kind||'');
+      const updated=s.updatedAt||'';
+      const age=Date.parse(updated);
+      const isRecent=Number.isFinite(age)&&Date.now()>=age&&Date.now()-age<=15*60*1000;
+      return `<article class="rbad-position-card"><div class="rbad-position-head"><strong>Hog ${i}</strong>${pirBadge(kind)}</div>
+        <div class="rbad-position-details"><div><span>Last PIR event</span><strong>${escapeHtml(kind?pirLabels[kind]||kind:'Not reported')}</strong></div>
+        <div><span>Last detected time</span><strong>${escapeHtml(updated?fmtDate(updated):'No data')}</strong></div>
+        <div><span>Last activity duration</span><strong>${escapeHtml(kind==='motion_ended'?pirDuration(s.durationMs):'—')}</strong></div>
+        <div><span>Monitoring session</span><strong>${escapeHtml(s.sessionId?String(s.sessionId).slice(0,24):'Not reported')}</strong></div></div>
+        <p class="rbad-freshness ${isRecent?'is-fresh':'is-stale'}">${isRecent?'● Recent PIR event (within 15 min)':'● Historical / no PIR event — live monitoring unconfirmed'}</p></article>`;
+    }).join('');
+    const pirRows=pirEvents.slice(0,30).map(e=>{
+      const kind=String(e.kind||'');
+      return `<tr><td><strong>Hog ${escapeHtml(e.hog??'—')}</strong></td><td>${pirBadge(kind)}</td>
+      <td>${escapeHtml(e.timestamp?fmtDate(e.timestamp):'No timestamp')}</td>
+      <td>${escapeHtml(kind==='motion_ended'?pirDuration(e.durationMs):'—')}</td>
+      <td>${escapeHtml(e.description||'—')}</td></tr>`;
+    }).join('');
+    const pirTable=!pirAvailable?'<div class="rbad-empty">PIR API unavailable. Check the server and try Refresh.</div>':
+      !pirEvents.length?'<div class="rbad-empty">No PIR events recorded yet. Records appear after a successful feed release and sensor activity.</div>':
+      `<div class="pir-table-scroll"><table class="pir-activity-table"><thead><tr><th>Feeding position</th><th>PIR activity</th><th>Detected time</th><th>Duration</th><th>Details</th></tr></thead><tbody>${pirRows}</tbody></table></div>`;
+    const now=Date.now();
+    // Match the server's 90-second freshness policy; do not count stale stored values as live.
+    const fresh=h=>{const t=Date.parse(h?.updatedAt||'');return Number.isFinite(t)&&t<=now&&now-t<=90000&&String(h?.status||'').toUpperCase()!=='NO_RECENT_DATA';};
+    const reporting=hogs.filter(fresh).length;
+    const storedCounts=hogs.reduce((sum,h)=>sum+(Number(h.anomalyCount)||0),0);
+    const safeDate=v=>v?fmtDate(v):'No timestamp received';
+    const formatGrams=v=>{const n=num(v);return n===null?'Not reported':(n/1000).toFixed(3)+' kg';};
+    const ruleEvents=alerts.filter(a=>{
+      const origin=String(a.source||a.origin||a.category||a.eventType||'').toLowerCase();
+      const title=String(a.title||a.rule||a.name||'').toLowerCase();
+      return /rule|anomal|rbad|feeding|dispens|sensor|timeout/.test(origin)||/under.dispens|over.dispens|sensor.fault|timeout|abnormal|feeding anomaly/.test(title);
+    });
+    const eventTime=a=>a.timestamp||a.createdAt||a.detectedAt||a.updatedAt;
+    const eventMs=a=>Date.parse(eventTime(a)||'');
+    const today=new Date();
+    const startToday=new Date(today.getFullYear(),today.getMonth(),today.getDate()).getTime();
+    const todayEvents=ruleEvents.filter(a=>{const t=eventMs(a);return Number.isFinite(t)&&t>=startToday&&t<=now;});
+    const sortedEvents=[...ruleEvents].sort((a,b)=>(eventMs(b)||0)-(eventMs(a)||0));
+    const stateLabel=state=>({NO_RECENT_DATA:'No recent data',DISPENSING:'Dispensing',TARGET_REACHED:'Target reached',UNDER_DISPENSED:'Under-dispensed',OVER_DISPENSED:'Over-dispensed',SENSOR_FAULT:'Sensor fault',TIMEOUT:'Timed out',FAILED:'Failed'})[state]||state.replaceAll('_',' ');
+    const stateBadge=state=>`<span class="status-badge ${/FAULT|TIMEOUT|UNDER|OVER|FAILED|ERROR|ANOMALY/.test(state)?'bad':state==='TARGET_REACHED'?'good':state==='DISPENSING'?'warn':'neutral'}"><i></i>${escapeHtml(stateLabel(state))}</span>`;
+    const deviceCards=[1,2,3].map(i=>{
+      const h=hogs.find(x=>Number(x.hog)===i);
+      const isFresh=fresh(h);
+      const state=isFresh?String(h.status||'NO_RECENT_DATA').toUpperCase():'NO_RECENT_DATA';
+      return `<article class="rbad-position-card"><div class="rbad-position-head"><strong>Hog ${i}</strong>${stateBadge(state)}</div>
+      <div class="rbad-position-details"><div><span>Stored anomaly count</span><strong>${escapeHtml(h?.anomalyCount??'—')}</strong></div><div><span>Last measured amount</span><strong>${escapeHtml(formatGrams(h?.actualGrams))}</strong></div><div><span>Last scheduled target</span><strong>${escapeHtml(formatGrams(h?.targetGrams))}</strong></div><div><span>Last device reading</span><strong>${escapeHtml(safeDate(h?.updatedAt))}</strong></div></div><p class="rbad-freshness ${isFresh?'is-fresh':'is-stale'}">${isFresh?'● Fresh device reading':'● Historical / missing reading — not live'}</p></article>`;
+    }).join('');
+    const eventList=!alertsAvailable?'<div class="rbad-empty">Alert history unavailable. Check the API and try Refresh.</div>':!sortedEvents.length?'<div class="rbad-empty">No matching rule-based events found in loaded alert history. This does not prove the feeder is healthy.</div>':
+      `<div class="rbad-event-list">${sortedEvents.slice(0,12).map(a=>{
+        const title=val(a,['title','rule','name','eventType'])||'Rule-based event';
+        const description=val(a,['message','description','details','reason'])||'No additional details supplied';
+        const hog=val(a,['hog','hogId','pen','hogNumber']);
+        return `<article class="rbad-event"><div class="rbad-event-head"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(safeDate(eventTime(a)))}</span></div><p>${escapeHtml(description)}</p>${hog!==null?`<small>Feeding position: ${escapeHtml(hog)}</small>`:''}</article>`;
+      }).join('')}</div>`;
+    body.innerHTML=`<div class="rbad-dashboard"><div class="rbad-metrics">
+      <article class="rbad-kpi"><span>Fresh feeding positions</span><strong>${reporting} / 3</strong><small>Device status updated within 90 seconds</small></article>
+      <article class="rbad-kpi"><span>Today's recorded anomalies</span><strong>${alertsAvailable?todayEvents.length:'—'}</strong><small>${alertsAvailable?'Based on timestamped matching alert events':'Alert API unavailable'}</small></article>
+      <article class="rbad-kpi"><span>Stored device anomaly counts</span><strong>${storedCounts}</strong><small>From last stored hog status · NOT a daily total</small></article>
+      <article class="rbad-kpi"><span>Monitoring refresh</span><strong>10 sec</strong><small>Website polling · not ESP32 reporting frequency</small></article>
+    </div>
+    <section class="panel rbad-monitor-panel"><div class="panel-heading"><div><h2>Anomaly status by feeding position</h2><p>Last reported measurements and abnormal conditions · live progress stays in Feeding Schedule</p></div>${reporting?statusBadge(`${reporting} fresh`):statusBadge('Awaiting fresh device data')}</div>
+      <div class="rbad-position-grid">${deviceCards}</div><p class="rbad-explainer">Historical sensor readings are displayed for reference only. No recent data does not mean normal operation or absence of anomalies.</p>
+    </section>
+    <section class="panel rbad-monitor-panel pir-monitor-panel"><div class="panel-heading"><div><h2>PIR Motion Status by Feeding Position</h2><p>Motion sensor activity after feed release · motion does not confirm eating</p></div>${statusBadge(pirAvailable?'PIR API available':'PIR API unavailable')}</div>
+      <div class="rbad-position-grid">${pirCards}</div>
+      <div class="pir-table-heading"><h3>PIR Activity Records</h3><p>Latest 30 reported events across Hog 1, Hog 2 and Hog 3</p></div>
+      ${pirTable}
+      <p class="rbad-explainer">No motion and delayed motion are saved as PIR anomaly events. Motion started/ended are activity records. Duration is approximate and depends on PIR sensor behavior. A recent event is not proof that monitoring is currently active.</p>
+    </section>
+    <div class="content-grid mt-20"><section class="panel"><div class="panel-heading"><div><h2>Rule-based anomaly event history</h2><p>Timestamped matching alerts received from the existing backend</p></div><a href="/mobile-app.html" class="btn btn-light">View all alerts →</a></div>${eventList}</section>
+    <section class="panel"><div class="panel-heading"><div><h2>Monitoring health</h2><p>Separate backend availability from device freshness</p></div></div>
+      <div class="detail-list spacious"><div><span>Feeding status API</span><strong class="rbad-health-ok">● Available</strong></div><div><span>Fresh device positions</span><strong>${reporting} of 3</strong></div><div><span>Alert history API</span><strong class="${alertsAvailable?'rbad-health-ok':'rbad-health-error'}">${alertsAvailable?'● Available':'● Unavailable'}</strong></div><div><span>Last successful status API check</span><strong>${escapeHtml(new Date().toLocaleString())}</strong></div></div>
+      <p class="rbad-explainer">API availability only confirms that stored data can be retrieved. Device freshness is checked separately. Neither API response proves the ESP32 is online or that anomaly detection is running.</p><a href="/feeding-schedule.html" class="btn btn-light btn-wide">View live feeding progress →</a></section></div></div>`;
+  }
+
+  // Group recent shared activity by account, without merging users who share a display name.
+  function activityActorKey(a) {
+    const uid = a.actorUid || a.actor?.uid || a.actorId || a.userId;
+    const email = a.actorEmail || a.actor?.email || a.createdByEmail;
+    if (uid) return 'uid:' + String(uid);
+    if (email) return 'email:' + String(email).trim().toLowerCase();
+    return 'name:' + String(a.actorName || a.actor?.name || a.createdByName || 'Unknown user') + '|role:' + String(a.actorRole || a.actor?.role || 'Unknown');
+  }
+  function activityActorGroups(items) {
+    const groups = new Map();
+    for (const a of items) {
+      const key = activityActorKey(a);
+      if (!groups.has(key)) groups.set(key, {
+        name: a.actorName || a.actor?.name || a.createdByName || a.actorEmail || a.actor?.email || 'Unknown user',
+        role: a.actorRole || a.actor?.role || 'Role unknown',
+        items: []
+      });
+      groups.get(key).items.push(a);
+    }
+    return [...groups.values()].sort((a,b) => String(b.items[0]?.timestamp||'').localeCompare(String(a.items[0]?.timestamp||'')));
+  }
+  const selectedActivityIds = new Set();
+  let currentDashboardActivity = [];
+  function sharedActivityCards(groups, totalActivity, shownCount) {
+    if (!groups.length) return emptyState('No shared activity yet','Schedule changes, device requests, and other logged actions will appear here.');
+    return `<div class="shared-actor-grid">${groups.map((g,i) => `
+      <article class="shared-actor-card ${/admin/i.test(g.role)?'role-admin':/owner/i.test(g.role)?'role-owner':'role-worker'}">
+        <div class="shared-actor-top"><label class="shared-actor-select" title="Select all loaded activities for this user"><input type="checkbox" class="shared-actor-check" data-actor-index="${i}" aria-label="Select activities for ${escapeHtml(g.name)}"> Select</label><span class="shared-actor-avatar" aria-hidden="true">${escapeHtml(String(g.name).trim().slice(0,1).toUpperCase() || '?')}</span><span class="shared-actor-count">${g.items.length} ${g.items.length===1?'activity':'activities'}</span></div>
+        <h3>${escapeHtml(g.name)}</h3>
+        <span class="shared-actor-role">${escapeHtml(g.role)}</span>
+        <p>Last activity: ${fmtDate(g.items[0]?.timestamp)}</p>
+        <button type="button" class="btn btn-light btn-wide shared-actor-show" data-actor-index="${i}" aria-label="Show activity for ${escapeHtml(g.name)}">Show activity →</button>
+      </article>`).join('')}</div>
+      ${totalActivity > shownCount ? `<p class="shared-actor-note">Showing users found in the ${shownCount} most recent activities (${totalActivity} total stored). Older activities are not included in these cards.</p>` : ''}`;
+  }
+  function showActorActivityDialog(group) {
+    document.getElementById('actor-activity-dialog')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'actor-activity-dialog';
+    overlay.className = 'permission-overlay';
+    overlay.innerHTML = `<section class="permission-dialog shared-actor-dialog" role="dialog" aria-modal="true" aria-labelledby="actor-activity-title" tabindex="-1">
+      <div class="shared-actor-modal-header"><span class="shared-actor-avatar" aria-hidden="true">${escapeHtml(String(group.name).trim().slice(0,1).toUpperCase()||'?')}</span><div><h2 id="actor-activity-title">${escapeHtml(group.name)}</h2><span class="shared-actor-role">${escapeHtml(group.role)}</span></div></div>
+      <p class="shared-actor-modal-summary">${group.items.length} recent ${group.items.length===1?'activity':'activities'} in the loaded history</p>
+      <div class="shared-actor-modal-list" tabindex="0" aria-label="User activity history">${group.items.map(a=>`<div class="shared-actor-activity"><label class="shared-actor-select"><input type="checkbox" class="shared-activity-item-check" data-activity-id="${escapeHtml(a.id||'')}" ${selectedActivityIds.has(String(a.id))?'checked':''} aria-label="Select activity"> <span class="event-dot" aria-hidden="true"></span></label><div><strong>${escapeHtml(a.action||'Changed item')}${a.entity?' — '+escapeHtml(a.entity):''}</strong><small>${fmtDate(a.timestamp)}</small></div></div>`).join('')}</div>
+      <div class="permission-actions"><button type="button" class="btn btn-light" id="cancel-actor-selection">Cancel selection</button><button type="button" class="btn btn-danger" id="delete-actor-selected" disabled>Delete selected (0)</button><button type="button" class="btn btn-primary" id="close-actor-activity">Done</button></div>
+    </section>`;
+    document.body.appendChild(overlay);
+    const previousFocus = document.activeElement;
+    const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); if (previousFocus?.isConnected) previousFocus.focus(); };
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); close(); }
+      if (e.key === 'Tab') {
+        const focusables = [...overlay.querySelectorAll('button,[tabindex="0"]')];
+        const first = focusables[0], last = focusables[focusables.length-1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    overlay.querySelectorAll('.shared-activity-item-check').forEach(box => {
+      box.onchange = () => {
+        if (!box.dataset.activityId) return;
+        if (box.checked) selectedActivityIds.add(box.dataset.activityId);
+        else selectedActivityIds.delete(box.dataset.activityId);
+        updateActivitySelectionControls();
+        updateModalDeleteButton();
+      };
+    });
+    const updateModalDeleteButton = () => {
+      const count = group.items.filter(a => selectedActivityIds.has(String(a.id))).length;
+      const button = overlay.querySelector('#delete-actor-selected');
+      button.disabled = count === 0;
+      button.textContent = `Delete selected (${count})`;
+    };
+    updateModalDeleteButton();
+    overlay.querySelector('#delete-actor-selected').onclick = () => {
+      const count = group.items.filter(a => selectedActivityIds.has(String(a.id))).length;
+      if (!count) return;
+      close();
+      showSelectedActivityDeleteDialog(group.items.map(a=>String(a.id)).filter(id=>selectedActivityIds.has(id)));
+    };
+    overlay.querySelector('#cancel-actor-selection').onclick = () => {
+      for (const a of group.items) selectedActivityIds.delete(String(a.id));
+      updateActivitySelectionControls();
+      updateModalDeleteButton();
+      close();
+    };
+    overlay.querySelector('#close-actor-activity').onclick = close;
+    overlay.addEventListener('click', e => { if(e.target === overlay) close(); });
+    overlay.querySelector('#close-actor-activity').focus();
+  }
+  function installSharedActorStyles() {
+    if (document.getElementById('shared-actor-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'shared-actor-styles';
+    style.textContent = `
+      .shared-actor-select{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;color:#2b6247;cursor:pointer}
+      .shared-actor-select input{width:17px;height:17px;accent-color:#16834c;cursor:pointer}
+      .shared-actor-top{flex-wrap:wrap}
+      .shared-actor-activity .shared-actor-select{flex-shrink:0}
+      .activity-heading-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+      .activity-selection-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+      .shared-actor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px;margin-top:20px}
+      .shared-actor-card{--card-accent:#16834c;--card-light:#e9f8ef;position:relative;isolation:isolate;overflow:hidden;padding:24px;border:1px solid #cfe9d9;border-radius:20px;background:linear-gradient(145deg,#f0fbf4 0%,#ffffff 68%);box-shadow:0 5px 18px rgba(19,91,57,.055);transition:box-shadow .22s,border-color .22s,transform .22s;min-width:0}
+      .shared-actor-card.role-admin{--card-accent:#7356ba;--card-light:#f0eafb;border-color:#ded4f3;background:linear-gradient(145deg,#f5f0ff 0%,#ffffff 68%)}
+      .shared-actor-card.role-owner{--card-accent:#bd7827;--card-light:#fff3df;border-color:#f0dfc3;background:linear-gradient(145deg,#fff7e8 0%,#ffffff 68%)}
+      .shared-actor-card::before{content:'';position:absolute;inset:0 0 auto;height:5px;background:var(--card-accent)}
+      .shared-actor-card::after{content:'';position:absolute;width:145px;height:145px;border-radius:50%;right:-60px;top:-60px;background:var(--card-light);opacity:.65;z-index:-1}
+      .shared-actor-card:hover,.shared-actor-card:focus-within{border-color:var(--card-accent);box-shadow:0 14px 34px rgba(29,69,48,.14);transform:translateY(-3px)}
+      .shared-actor-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+      .shared-actor-avatar{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:52px;height:52px;border-radius:17px;background:var(--card-light,#e2f5e9);color:var(--card-accent,#176c45);font-size:22px;font-weight:800;box-shadow:inset 0 0 0 1px rgba(80,80,80,.06)}
+      .shared-actor-count{font-size:12px;font-weight:700;color:var(--card-accent);background:var(--card-light);padding:7px 11px;border-radius:20px}
+      .shared-actor-card h3{font-size:19px;margin:18px 0 7px;letter-spacing:-.35px;color:#173b2b;overflow-wrap:anywhere}
+      .shared-actor-role{display:inline-block;background:var(--card-light,#e8f5ec);color:var(--card-accent,#17633e);font-weight:750;font-size:12px;padding:6px 12px;border-radius:20px}
+      .shared-actor-card p{font-size:12px;color:#64766b;margin:18px 0;line-height:1.6}
+      .shared-actor-card .shared-actor-show{border:1px solid transparent;background:var(--card-accent);color:#fff;font-weight:750;border-radius:12px;min-height:44px;transition:filter .2s,transform .2s}
+      .shared-actor-card .shared-actor-show:hover{filter:brightness(.91);transform:translateY(-1px)}
+      .shared-actor-card .shared-actor-show:focus-visible{outline:3px solid var(--card-accent);outline-offset:3px}
+      .shared-actor-note{margin-top:14px;color:#6c7b73;font-size:12px}
+      #actor-activity-dialog .shared-actor-dialog{width:min(94vw,620px);max-height:min(85vh,760px);display:flex;flex-direction:column;text-align:left}
+      #actor-activity-dialog .shared-actor-modal-header{display:flex;align-items:center;gap:13px}
+      #actor-activity-dialog .shared-actor-modal-header h2{margin:0 0 5px;overflow-wrap:anywhere}
+      #actor-activity-dialog .shared-actor-modal-summary{margin:16px 0 8px;color:#64766c}
+      #actor-activity-dialog .shared-actor-modal-list{overflow:auto;min-height:0;max-height:48vh;border-top:1px solid #e5ece7;border-bottom:1px solid #e5ece7}
+      #actor-activity-dialog .shared-actor-activity{display:flex;align-items:flex-start;gap:12px;padding:15px 2px;border-bottom:1px solid #eaf0eb}
+      #actor-activity-dialog .shared-actor-activity:last-child{border-bottom:0}
+      #actor-activity-dialog .shared-actor-activity strong{display:block;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+      #actor-activity-dialog .shared-actor-activity small{display:block;margin-top:5px;color:#6b7c72}
+      #actor-activity-dialog .permission-actions{margin-top:18px}
+      @media(prefers-reduced-motion:reduce){.shared-actor-card{transition:none}}
+    `;
+    document.head.appendChild(style);
+  }
+  function dispensingChart(records) {
+    // Use the actual saved feeding-event timestamp, not generated chart dates.
+    const items=(Array.isArray(records)?records:[]).slice(0,8).reverse();
+    if(!items.length)return emptyState('No dispensing data yet','Recorded dispensing events will appear here.');
+    const values=items.map(r=>{
+      const rawTime=val(r,['timestamp','createdAt','date','time']);
+      const stamp=rawTime===null||rawTime===undefined?'':fmtDate(rawTime);
+      return {
+        hog:String(val(r,['tray','trayId','feeder','destination','hog','hogId'])||'Feeder'),
+        measured:Math.max(0,Number(val(r,['dispensedWeightKg','dispensedKg','amountKg','weightKg','amount','weight'])||0)),
+        target:Math.max(0,Number(val(r,['targetWeightKg','targetKg','targetAmountKg'])||0)),
+        stamp:stamp&&stamp!=='—'?String(stamp):'Time not recorded'
+      };
+    });
+    const max=Math.max(.1,...values.flatMap(v=>[v.measured,v.target])); // Dynamic axis: supports 1.5 kg, 2 kg and larger targets.
+    const w=600,h=254,left=48,right=12,top=15,bottom=69;
+    const chartH=h-top-bottom,slot=(w-left-right)/values.length;
+    const y=v=>top+chartH*(1-v/max);
+    const parts=[`<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Latest ${values.length} actual feeding records, labeled with saved date and time. Green indicates dispensed weight and blue indicates target weight." preserveAspectRatio="xMidYMid meet">`];
+    for(let i=0;i<=4;i++){
+      const v=max*i/4,yy=y(v);
+      parts.push(`<line x1="${left}" y1="${yy}" x2="${w-right}" y2="${yy}" class="chart-gridline"/><text x="${left-8}" y="${yy+4}" text-anchor="end" class="chart-axis-label">${v.toFixed(v<1?2:1)}</text>`);
+    }
+    values.forEach((v,i)=>{
+      const x=left+i*slot+slot*.19,bw=slot*.27,base=top+chartH;
+      const mh=chartH*v.measured/max,th=chartH*v.target/max;
+      const safeTime=escapeHtml(v.stamp),safeHog=escapeHtml(v.hog);
+      const fullLabel=`${safeTime} | ${safeHog} | Dispensed: ${v.measured} kg | Target: ${v.target} kg`;
+      parts.push(`<rect x="${x}" y="${base-mh}" width="${bw}" height="${Math.max(1,mh)}" rx="3" class="chart-measured"><title>${fullLabel}</title></rect>`);
+      parts.push(`<rect x="${x+bw+3}" y="${base-th}" width="${bw}" height="${Math.max(1,th)}" rx="3" class="chart-target"><title>${fullLabel}</title></rect>`);
+      const dt=v.stamp.split(', ');
+      const day=dt.length>1?dt.slice(0,-1).join(', '):v.stamp;
+      const time=dt.length>1?dt[dt.length-1]:'';
+      const center=left+i*slot+slot/2;
+      parts.push(`<text x="${center}" y="${base+17}" text-anchor="middle" class="chart-date-label">${escapeHtml(day)}</text>`);
+      if(time)parts.push(`<text x="${center}" y="${base+32}" text-anchor="middle" class="chart-time-label">${escapeHtml(time)}</text>`);
+    });
+    parts.push('</svg>');
+    const rows=values.map((v,i)=>`<li class="chart-data-entry"><span class="chart-data-index">${i+1}</span><div class="chart-data-meta"><strong>${escapeHtml(v.stamp)}</strong><span>${escapeHtml(v.hog)}</span></div><div class="chart-data-numbers"><span class="chart-data-measured">${v.measured} kg <small>Dispensed</small></span><span class="chart-data-target">${v.target} kg <small>Target</small></span></div></li>`).join('');
+    return `<div class="dispense-chart"><div class="chart-legend"><span><i class="legend-measured"></i>Dispensed</span><span><i class="legend-target"></i>Target</span><span class="chart-unit">Weight in kg</span></div>${parts.join('')}<p class="chart-footnote">Recorded date and time are taken from saved feeding events. Hover over a bar for exact values.</p><details class="chart-data-details"><summary>View exact chart data</summary><ol class="chart-data-list">${rows}</ol></details></div>`;
+  }
+  async function renderDashboard() {
+    const version = routeVersion;
+    const isWorkerDashboard = role === 'Farm Worker';
+    const [d, activityData] = await Promise.all([api('/api/summary'), isWorkerDashboard ? Promise.resolve({activity: [], totalCount: 0}) : api('/api/activity')]);
+    if (version !== routeVersion) return;
+    const sharedActivity = activityData.activity || [];
+    const totalActivity = Number.isFinite(Number(activityData.totalCount)) ? Number(activityData.totalCount) : sharedActivity.length;
+    const actorGroups = activityActorGroups(sharedActivity);
+    currentDashboardActivity = sharedActivity;
+    installSharedActorStyles();
+    const stock=d.feedStock.percentage===null?'—':`${d.feedStock.percentage}%`;
+    const stockSub=d.feedStock.raw===null?'No feed-stock reading received':d.feedStock.low?'Below the configured low-feed threshold':'Latest sensor reading';
+    const online=d.device.online?'Online':'Offline';
+    body.innerHTML=`<div class="metric-grid">${metric('Feed stock level',stock,stockSub,'◉',d.feedStock.low?'warn':'')}${metric('Feed dispensed today',kg(d.feedDispensedTodayKg),'Sum of records dated today','↗')}${metric('Feeding records',d.recordsCount,'Records currently stored','▤')}${metric('Feeder connectivity',statusBadge(online),d.device.lastSeen?`Last seen ${fmtDate(d.device.lastSeen)}`:'No last-seen timestamp received','⌁',d.device.online?'good':'warn')}</div><div class="content-grid"><section class="panel panel-wide"><div class="panel-heading"><div><h2>Recent feed dispensing</h2><p>Data recorded by the IoT feeding system</p></div>${isWorkerDashboard ? '' : '<a class="link-button" href="/feed-consumption.html">View all →</a>'}</div>${dispensingChart(d.recentRecords)}</section><section class="panel"><div class="panel-heading"><div><h2>Device overview</h2><p>Most recent device status</p></div></div><div class="device-overview"><div class="device-symbol">⌁</div><div><strong>ESP32 feeder</strong><p>${d.device.online?'Connection detected — feeder online':'No recent connection detected'}</p></div>${statusBadge(d.device.online?'Online':'Offline')}</div><div class="detail-list"><div><span>Schedules stored (farm-wide)</span><strong>${d.schedulesCount}</strong></div>${isWorkerDashboard ? '' : `<div><span>Rule-based events</span><strong>${d.anomalyCount}</strong></div>`}<div><span>Tray readings</span><strong>${d.trays.length}</strong></div></div>${isDeviceAdmin ? '<a class="btn btn-light btn-wide" href="/device-settings.html">Manage device</a>' : ''}</section></div>${isWorkerDashboard ? '' : `<section class="panel mt-20"><div class="panel-heading"><div><h2>Recent rule-based events</h2><p>Recent feeding alerts</p></div><a class="link-button" href="/mobile-app.html">View alerts →</a></div>${d.recentAnomalies.length?`<div class="event-list">${d.recentAnomalies.map(a=>`<div class="event-row"><span class="event-dot"></span><div><strong>${escapeHtml(val(a,['title','type','rule','name'])||'System event')}</strong><p>${escapeHtml(val(a,['message','description','details'])||'No event description was stored.')}</p></div><time>${fmtDate(val(a,['timestamp','createdAt','time']))}</time></div>`).join('')}</div>`:emptyState('No events recorded','Rule-based events will appear here after the device or backend writes them to the database.')}</section>`}${isWorkerDashboard ? '' : `<section class="panel mt-20"><div class="panel-heading"><div><h2>Recent Shared Activity</h2><p>Recent actions by all shared users across the website</p><span class="activity-total" aria-live="polite">${totalActivity} total ${totalActivity===1?'activity':'activities'} stored · showing ${sharedActivity.length} recent · ${actorGroups.length} ${actorGroups.length===1?'user':'users'}</span></div><div class="activity-heading-actions"><div class="activity-selection-actions"><button type="button" class="btn btn-light" id="cancel-activity-selection" hidden>Cancel</button></div>${isDeviceAdmin ? `<button type="button" class="btn btn-danger-outline" id="delete-selected-activity" hidden>Delete selected (0)</button><button type="button" class="btn btn-danger-outline" id="clear-shared-activity" ${totalActivity===0?'disabled':''}>Clear all</button>` : ''}</div></div>${sharedActivityCards(actorGroups,totalActivity,sharedActivity.length)}</section>`}`;
+    if (isWorkerDashboard) return;
+    const clearButton = document.getElementById('clear-shared-activity');
+    // Only selectable records that have a Firebase database key are actionable.
+    const validActivityIds = new Set(sharedActivity.map(a => String(a.id || '')).filter(Boolean));
+    for (const id of selectedActivityIds) if (!validActivityIds.has(id)) selectedActivityIds.delete(id);
+    body.querySelectorAll('.shared-actor-check').forEach(box => {
+      const group = actorGroups[Number(box.dataset.actorIndex)];
+      const ids = (group?.items || []).map(a => String(a.id || '')).filter(Boolean);
+      box.disabled = !isDeviceAdmin || !ids.length;
+      box.onchange = () => { ids.forEach(id => box.checked ? selectedActivityIds.add(id) : selectedActivityIds.delete(id)); updateActivitySelectionControls(); };
+    });
+    body.querySelector('#cancel-activity-selection').onclick = () => { selectedActivityIds.clear(); updateActivitySelectionControls(); };
+    
+    updateActivitySelectionControls();
+    const selectedButton = document.getElementById('delete-selected-activity');
+    if (selectedButton) selectedButton.onclick = () => showSelectedActivityDeleteDialog();
+    if (clearButton) clearButton.onclick = () => showClearActivityDialog(totalActivity);
+    body.querySelectorAll('.shared-actor-show').forEach(button => {
+      button.onclick = () => { const group = actorGroups[Number(button.dataset.actorIndex)]; if(group) showActorActivityDialog(group); };
+    });
+  }
+
+  function updateActivitySelectionControls() {
+    const btn = document.getElementById('delete-selected-activity');
+    const cancel = document.getElementById('cancel-activity-selection');
+    const clear = document.getElementById('clear-shared-activity');
+    if (clear) clear.hidden = selectedActivityIds.size > 0;
+    if (btn) { btn.hidden = !selectedActivityIds.size; btn.disabled = !selectedActivityIds.size; btn.textContent = `Delete selected (${selectedActivityIds.size})`; }
+    if (cancel) cancel.hidden = !selectedActivityIds.size;
+    document.querySelectorAll('.shared-actor-check').forEach(box => {
+      const group = activityActorGroups(currentDashboardActivity)[Number(box.dataset.actorIndex)];
+      const ids = (group?.items || []).map(a => String(a.id || '')).filter(Boolean);
+      const n = ids.filter(id => selectedActivityIds.has(id)).length;
+      box.checked = !!ids.length && n === ids.length;
+      box.indeterminate = n > 0 && n < ids.length;
+    });
+    document.querySelectorAll('.shared-activity-item-check').forEach(box => { box.checked = selectedActivityIds.has(box.dataset.activityId); });
+  }
+  function showSelectedActivityDeleteDialog(onlyIds = [...selectedActivityIds]) {
+    if (!isDeviceAdmin) return;
+    const ids = [...new Set(onlyIds)];
+    if (!ids.length) return;
+    document.getElementById('selected-activity-dialog')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'selected-activity-dialog';
+    overlay.className = 'permission-overlay';
+    overlay.innerHTML = `<style>
+      #selected-activity-dialog [hidden]{display:none!important}
+      #selected-activity-dialog .activity-ring{width:112px;height:112px;margin:18px auto;position:relative}
+      #selected-activity-dialog .activity-ring svg{width:112px;height:112px;transform:rotate(-90deg)}
+      #selected-activity-dialog .activity-ring circle{fill:none;stroke-width:9}
+      #selected-activity-dialog .activity-ring .base{stroke:#e5ece8}
+      #selected-activity-dialog .activity-ring .value{stroke:#16834c;stroke-linecap:round;stroke-dasharray:289.03;stroke-dashoffset:289.03;transition:stroke-dashoffset .4s}
+      #selected-activity-dialog .activity-ring.working .value{stroke-dasharray:68 221;animation:activity-selected-spin 1.3s linear infinite;transform-origin:56px 56px}
+      #selected-activity-dialog .percent{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:25px;font-weight:750}
+      @keyframes activity-selected-spin{to{transform:rotate(360deg)}}
+      @media(prefers-reduced-motion:reduce){#selected-activity-dialog .activity-ring.working .value{animation:none}}
+    </style><section class="permission-dialog" role="alertdialog" aria-modal="true" aria-labelledby="selected-activity-title" tabindex="-1">
+      <div class="permission-icon clear-icon" id="selected-activity-icon">!</div>
+      <h2 id="selected-activity-title">Delete ${ids.length} selected ${ids.length===1?'activity':'activities'}?</h2>
+      <p id="selected-activity-desc">Only the selected activity records will be permanently deleted from the shared Firebase history. This cannot be undone.</p>
+      <div id="selected-activity-progress" hidden role="status" aria-live="polite">
+        <div class="activity-ring" id="selected-activity-ring" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><svg viewBox="0 0 112 112" aria-hidden="true"><circle class="base" cx="56" cy="56" r="46"/><circle class="value" cx="56" cy="56" r="46"/></svg><span class="percent" id="selected-activity-percent">0%</span></div>
+        <p id="selected-activity-status">Waiting for server confirmation…</p>
+      </div>
+      <div class="permission-actions" id="selected-activity-actions"><button type="button" class="btn btn-light" id="selected-activity-cancel">Cancel</button><button type="button" class="btn btn-danger" id="selected-activity-confirm">Delete</button></div>
+      <div class="permission-actions" id="selected-activity-done" hidden><button type="button" class="btn btn-primary" id="selected-activity-close">Done</button></div>
+    </section>`;
+    document.body.appendChild(overlay);
+    let busy = false;
+    const close = () => { if (busy) return; document.removeEventListener('keydown', onKey); overlay.remove(); };
+    const onKey = e => { if (e.key === 'Escape' && !busy) close(); };
+    document.addEventListener('keydown', onKey);
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+    overlay.querySelector('#selected-activity-cancel').onclick = close;
+    overlay.querySelector('#selected-activity-close').onclick = close;
+    overlay.querySelector('#selected-activity-confirm').onclick = async () => {
+      busy = true;
+      overlay.querySelector('#selected-activity-actions').hidden = true;
+      overlay.querySelector('#selected-activity-progress').hidden = false;
+      const ring = overlay.querySelector('#selected-activity-ring');
+      ring.classList.add('working');
+      try {
+        const result = await api('/api/activity/delete-selected', { method:'POST', body: JSON.stringify({ids}) });
+        ring.classList.remove('working');
+        ring.querySelector('.value').style.strokeDasharray = '289.03';
+        ring.querySelector('.value').style.strokeDashoffset = '0';
+        ring.setAttribute('aria-valuenow','100');
+        overlay.querySelector('#selected-activity-percent').textContent = '100%';
+        overlay.querySelector('#selected-activity-title').textContent = 'Selected activity deleted';
+        overlay.querySelector('#selected-activity-desc').textContent = `${result.deletedCount} selected records removed from Firebase.`;
+        overlay.querySelector('#selected-activity-status').textContent = 'Server confirmed deletion.';
+        overlay.querySelector('#selected-activity-icon').textContent = '✓';
+        ids.forEach(id => selectedActivityIds.delete(id));
+        busy = false;
+        overlay.querySelector('#selected-activity-done').hidden = false;
+        overlay.querySelector('#selected-activity-close').focus();
+        await renderDashboard().catch(() => {});
+      } catch(err) {
+        ring.classList.remove('working');
+        overlay.querySelector('#selected-activity-title').textContent = 'Deletion failed';
+        overlay.querySelector('#selected-activity-desc').textContent = err.message || 'Server did not confirm deletion.';
+        overlay.querySelector('#selected-activity-status').textContent = '0–100% completion cannot be confirmed.';
+        busy = false;
+        overlay.querySelector('#selected-activity-done').hidden = false;
+        overlay.querySelector('#selected-activity-close').focus();
+      }
+    };
+    overlay.querySelector('#selected-activity-cancel').focus();
+  }
+  function showClearActivityDialog(totalActivity) {
+    if (!isDeviceAdmin || selectedActivityIds.size) return;
+    document.getElementById('clear-activity-dialog')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'clear-activity-dialog';
+    overlay.className = 'permission-overlay';
+    // Scoped styling keeps all other dashboard components unchanged.
+    overlay.innerHTML = `<style>
+      #clear-activity-dialog .activity-delete-progress {margin:18px 0 4px;text-align:center}
+      #clear-activity-dialog .activity-delete-ring {position:relative;width:112px;height:112px;margin:14px auto 12px}
+      #clear-activity-dialog .activity-delete-ring svg {display:block;width:112px;height:112px;transform:rotate(-90deg)}
+      #clear-activity-dialog .activity-delete-ring .ring-base {fill:none;stroke:#e5ece8;stroke-width:9}
+      #clear-activity-dialog .activity-delete-ring .ring-value {fill:none;stroke:#16834c;stroke-width:9;stroke-linecap:round;stroke-dasharray:289.03;stroke-dashoffset:289.03;transition:stroke-dashoffset .45s ease}
+      #clear-activity-dialog .activity-delete-ring.is-working .ring-value {stroke-dasharray:68 221;animation:activity-delete-spin 1.3s linear infinite;transform-origin:56px 56px}
+      #clear-activity-dialog .activity-delete-ring.is-error .ring-value {stroke:#c0392b;animation:none}
+      #clear-activity-dialog .activity-delete-percent {position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:750;color:#173f30}
+      #clear-activity-dialog .activity-delete-status {display:block}
+      #clear-activity-dialog .activity-delete-progress[hidden] {display:none}
+      #clear-activity-dialog .activity-delete-detail {display:block;font-size:12px;color:#60736b;margin-top:6px}
+      #clear-activity-dialog [hidden] {display:none !important}
+      @keyframes activity-delete-spin {to {transform:rotate(360deg)}}
+      @media (prefers-reduced-motion:reduce) {#clear-activity-dialog .activity-delete-ring.is-working .ring-value {animation:none}}
+    </style><section class="permission-dialog clear-activity-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-activity-title" aria-describedby="clear-activity-description">
+      <div class="permission-icon clear-icon" id="activity-delete-icon">!</div>
+      <h2 id="clear-activity-title">Clear all shared activity?</h2>
+      <p id="clear-activity-description">This will permanently delete all <strong>${totalActivity}</strong> shared activity ${totalActivity===1?'record':'records'} from Firebase for every user. This cannot be undone.</p>
+      <div class="activity-delete-progress" id="activity-delete-progress" role="status" aria-live="polite" hidden>
+        <strong class="activity-delete-status" id="activity-delete-status">Deleting activity…</strong>
+        <div class="activity-delete-ring" id="activity-delete-ring" role="progressbar" aria-label="Deleting shared activity" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Waiting for server confirmation">
+          <svg viewBox="0 0 112 112" aria-hidden="true"><circle class="ring-base" cx="56" cy="56" r="46"></circle><circle class="ring-value" cx="56" cy="56" r="46"></circle></svg>
+          <span class="activity-delete-percent" id="activity-delete-percent">0%</span>
+        </div>
+        <small class="activity-delete-detail" id="activity-delete-detail">Waiting for Firebase to confirm deletion. Please keep this window open.</small>
+      </div>
+      <div class="permission-actions clear-actions activity-delete-actions" id="activity-delete-actions"><button type="button" class="btn btn-light" id="cancel-clear-activity">Cancel</button><button type="button" class="btn btn-danger" id="confirm-clear-activity">Delete</button></div>
+      <div class="permission-actions clear-actions" id="activity-delete-done" hidden><button type="button" class="btn btn-primary" id="activity-delete-close">Done</button></div>
+    </section>`;
+    document.body.appendChild(overlay);
+    let busy = false;
+    const close = () => { if (busy) return; document.removeEventListener('keydown', onKey); overlay.remove(); };
+    const onKey = e => { if (e.key === 'Escape' && !busy) close(); };
+    document.addEventListener('keydown', onKey);
+    overlay.querySelector('#cancel-clear-activity').onclick = close;
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+    overlay.querySelector('#confirm-clear-activity').onclick = async () => {
+      busy = true;
+      overlay.querySelector('#activity-delete-actions').hidden = true;
+      overlay.querySelector('#activity-delete-progress').hidden = false;
+      overlay.querySelector('#activity-delete-ring').classList.add('is-working');
+      overlay.querySelector('#clear-activity-title').textContent = 'Clearing shared activity';
+      overlay.querySelector('#clear-activity-description').textContent = 'Your request has been sent. The activity will only be cleared after the server confirms success.';
+      try {
+        await api('/api/activity', { method: 'DELETE' });
+        const ring = overlay.querySelector('#activity-delete-ring');
+        ring.classList.remove('is-working');
+        ring.querySelector('.ring-value').style.strokeDasharray = '289.03';
+        ring.querySelector('.ring-value').style.strokeDashoffset = '0';
+        ring.setAttribute('aria-valuenow', '100');
+        ring.setAttribute('aria-valuetext', 'Completed');
+        overlay.querySelector('#activity-delete-percent').textContent = '100%';
+        overlay.querySelector('#activity-delete-status').textContent = 'Activity cleared successfully';
+        overlay.querySelector('#activity-delete-detail').textContent = 'Firebase confirmed the deletion.';
+        overlay.querySelector('#clear-activity-title').textContent = 'All activity cleared';
+        overlay.querySelector('#clear-activity-description').textContent = 'The shared activity records have been deleted.';
+        overlay.querySelector('#activity-delete-icon').textContent = '✓';
+        busy = false;
+        overlay.querySelector('#activity-delete-done').hidden = false;
+        overlay.querySelector('#activity-delete-close').onclick = close;
+        overlay.querySelector('#activity-delete-close').focus();
+        // Refresh the underlying dashboard without removing this confirmation popup.
+        selectedActivityIds.clear();
+        await renderDashboard().catch(() => {});
+      } catch (err) {
+        busy = false;
+        const ring = overlay.querySelector('#activity-delete-ring');
+        ring.classList.remove('is-working');
+        ring.classList.add('is-error');
+        ring.setAttribute('aria-valuetext', 'Failed; deletion not confirmed');
+        overlay.querySelector('#activity-delete-status').textContent = 'Could not clear activity';
+        overlay.querySelector('#activity-delete-detail').textContent = err.message || 'The server did not confirm deletion.';
+        overlay.querySelector('#clear-activity-title').textContent = 'Deletion failed';
+        overlay.querySelector('#clear-activity-description').textContent = 'Your activity records were not confirmed deleted. You can close this window and try again.';
+        overlay.querySelector('#activity-delete-done').hidden = false;
+        overlay.querySelector('#activity-delete-close').onclick = close;
+        overlay.querySelector('#activity-delete-close').focus();
+      }
+    };
+    overlay.querySelector('#cancel-clear-activity').focus();
+  }
+  // Client-side pagination: historical entries remain in Firebase; only visible rows change.
+  function paginateTable(table, pageSize=10) {
+    const tbody=table?.tBodies?.[0];
+    if(!tbody) return;
+    const rows=[...tbody.rows];
+    if(rows.length<=pageSize) return;
+    let page=1;
+    const total=Math.ceil(rows.length/pageSize);
+    const nav=document.createElement('nav');
+    nav.className='history-pagination';
+    nav.setAttribute('aria-label','History pages');
+    table.closest('.table-scroll').insertAdjacentElement('afterend',nav);
+    function draw() {
+      rows.forEach((r,i)=>{r.hidden=i<(page-1)*pageSize||i>=page*pageSize;});
+      nav.replaceChildren();
+      const label=document.createElement('span');
+      label.className='history-page-summary';
+      label.textContent=`Showing ${(page-1)*pageSize+1}–${Math.min(page*pageSize,rows.length)} of ${rows.length}`;
+      nav.append(label);
+      const controls=document.createElement('div');
+      controls.className='history-page-buttons';
+      function add(text,target,disabled=false,active=false) {
+        const b=document.createElement('button');b.type='button';b.textContent=text;
+        b.className='history-page-button'+(active?' active':'');
+        b.disabled=disabled;b.setAttribute('aria-label',text==='‹'?'Previous page':text==='›'?'Next page':`Page ${text}`);
+        if(active)b.setAttribute('aria-current','page');
+        b.onclick=()=>{page=target;draw();nav.scrollIntoView({block:'nearest'});};
+        controls.append(b);
+      }
+      add('‹',Math.max(1,page-1),page===1);
+      const start=Math.max(1,Math.min(page-2,total-4));
+      for(let p=start;p<=Math.min(total,start+4);p++)add(String(p),p,false,p===page);
+      add('›',Math.min(total,page+1),page===total);
+      nav.append(controls);
+    }
+    draw();
+  }
+  async function renderRecords() {
+    const version = routeVersion;
+    const d=await api('/api/feeding-records');
+    if (version !== routeVersion) return;
+    body.innerHTML=`<section class="panel"><div class="panel-heading"><div><h2>Feeding history</h2><p>Feed dispensed as measured by the system; this is not individual hog consumption.</p></div><button class="btn btn-primary export-records-green" id="export-records">Export PDF ↓</button></div><div class="table-scroll"><table id="records-table"><thead><tr><th>Recorded at</th><th>Tray / destination</th><th>Feed dispensed</th><th>Target amount</th><th>Status</th></tr></thead><tbody>${recordRows(d.records)}</tbody></table></div></section>`;
+    document.getElementById('export-records').onclick=()=>exportPdfReport('Feeding Records',d.records);
+    paginateTable(document.getElementById('records-table'),[10,25,50].includes(Number(localStorage.getItem('enriquez-pref-page')))?Number(localStorage.getItem('enriquez-pref-page')):10);
+  }
+  async function renderSchedules() {
+    const version = routeVersion;
+    const d = await api('/api/schedules');
+    if (version !== routeVersion) return;
+    const schedules = d.schedules || [];
+    body.innerHTML=`<section class="panel"><div class="panel-heading"><div><h2>My configured schedules</h2><p>Only schedules created by your signed-in account are shown here. Other users' schedules remain active on the shared feeder.</p></div><button type="button" class="btn btn-danger" id="bulk-delete-schedules" disabled>Delete selected (0)</button></div><div class="table-scroll"><table><thead><tr><th><input type="checkbox" id="select-all-schedules" aria-label="Select all schedules" title="Select all schedules" ${schedules.length?'':'disabled'}></th><th>Time</th><th>Hog pen</th><th>Target feed</th><th>Type / days</th><th>Created by</th><th>Status</th><th>Actions</th></tr></thead><tbody>${schedules.length?schedules.map(s=>`<tr><td><input type="checkbox" class="schedule-row-check" value="${escapeHtml(s.id)}" aria-label="Select schedule for Hog ${escapeHtml(val(s,['pen','hogPen','destination'])||'unknown')} at ${escapeHtml(s.time||'unknown')}"></td><td>${escapeHtml(s.mode==='weekly'&&Array.isArray(s.meals)&&s.meals.length?s.meals.map(m=>m.time).join(' / '):(s.time||'—'))}</td><td>${escapeHtml(val(s,['pen','hogPen','destination'])||'Not specified')}</td><td>${kg(val(s,['amountKg','targetKg','amount']))}</td><td>${escapeHtml(s.mode==='once'?`One-time: ${s.date||'—'}`:`Weekly: ${(s.days||[]).join(', ')||'—'}${s.meal&&s.meal!=='custom'?' · '+s.meal:''}`)}</td><td><strong>${escapeHtml(s.createdByName||s.createdByEmail||'Unknown user')}</strong><br><small>${escapeHtml(s.createdByRole||'Role not recorded')}</small></td><td>${statusBadge(s.enabled===false?'Paused':'Enabled')}</td><td><div class="row-actions"><button class="mini-btn" data-toggle="${escapeHtml(s.id)}" data-enabled="${s.enabled===false?'false':'true'}">${s.enabled===false?'Enable':'Pause'}</button><button class="mini-btn danger-text" data-delete="${escapeHtml(s.id)}">Delete</button></div></td></tr>`).join(''):`<tr><td colspan="8">No schedules created by this account yet.</td></tr>`}</tbody></table></div></section>
+    <div class="mt-20"><section class="panel"><div class="panel-heading"><div><h2>Add schedule</h2><p>Enter the feeding plan to store in Firebase.</p></div></div><form id="schedule-form" class="form-stack"><label>Hog pen<select id="schedule-pen" required><option value="1">Hog Pen 1</option><option value="2">Hog Pen 2</option><option value="3">Hog Pen 3</option></select></label><label>Schedule type<select id="schedule-mode"><option value="once">One-time (remove from active list after attempt)</option><option value="weekly">Weekly recurring (7 days, morning/noon/afternoon)</option></select></label><label id="once-date-label">Feeding date<input type="date" id="schedule-date" required></label><label id="once-time-label">Feeding time<input type="time" id="schedule-time" required></label><div id="weekly-meals" style="display:none"><p class="form-note">Every day (Monday–Sunday). Choose the three feeding times below. You can change each time freely.</p><div class="content-grid"><label>Morning<input type="time" id="meal-morning" value="07:00"></label><label>Noon<input type="time" id="meal-noon" value="12:00"></label><label>Afternoon<input type="time" id="meal-afternoon" value="17:00"></label></div></div><label>Target amount (kg)<input type="number" id="schedule-amount" min="0.01" step="0.01" placeholder="Enter kg" required></label><button class="btn btn-primary btn-wide" type="submit">Save schedule →</button></form><p class="form-note">One-time schedules disappear from the active list after the feeding attempt is queued; execution results remain in history. Weekly schedules stay until paused or deleted. The server scheduler must be enabled after hardware checks.</p></section></div>
+    <p class="form-note mt-20">Recent Shared Activity is available on the <a href="/dashboard.html">Dashboard</a>. Device configuration remains restricted to Admin.</p>`;
+    body.insertAdjacentHTML('beforeend','<div id="live-feeding-panel" aria-live="polite"></div>');
+    refreshFeedingProgress();
+    const modeEl=document.getElementById('schedule-mode'), dateEl=document.getElementById('schedule-date');
+    dateEl.min=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+    dateEl.value=dateEl.min;
+    const toggleMode=()=>{const weekly=modeEl.value==='weekly';document.getElementById('once-date-label').style.display=weekly?'none':'';document.getElementById('once-time-label').style.display=weekly?'none':'';document.getElementById('weekly-meals').style.display=weekly?'':'none';dateEl.required=!weekly;document.getElementById('schedule-time').required=!weekly;for(const id of ['meal-morning','meal-noon','meal-afternoon'])document.getElementById(id).required=weekly;};
+    modeEl.onchange=toggleMode;toggleMode();
+    document.getElementById('schedule-form').onsubmit=async e=>{e.preventDefault();try{
+      const mode=modeEl.value, days=mode==='weekly'?['Mon','Tue','Wed','Thu','Fri','Sat','Sun']:[];
+      const base={mode,date:dateEl.value,pen:document.getElementById('schedule-pen').value,amountKg:document.getElementById('schedule-amount').value,days};
+      const meals=mode==='weekly'?[{meal:'morning',time:document.getElementById('meal-morning').value},{meal:'noon',time:document.getElementById('meal-noon').value},{meal:'afternoon',time:document.getElementById('meal-afternoon').value}]:[];
+      if(mode==='weekly'&&meals.some(x=>!x.time))throw Error('Enter all feeding times.');
+      if(mode==='weekly'&&new Set(meals.map(x=>x.time)).size!==meals.length)throw Error('Choose different times for morning, noon, and afternoon.');
+      if(mode==='weekly'){
+        let capabilities;
+        try { capabilities=await api('/api/schedule-capabilities'); }
+        catch (_error) { throw Error('The server is running an older version. Replace server.js, restart npm start, then refresh this page. Your weekly schedule was NOT saved.'); }
+        if(!capabilities?.groupedWeeklyMeals) throw Error('The running server does not support combined weekly schedules. Restart the updated server.js.');
+      }
+      await api('/api/schedules',{method:'POST',body:JSON.stringify(mode==='weekly'?{...base,meals}:{...base,time:document.getElementById('schedule-time').value,meal:'custom'})});
+      await renderSchedules();message('One schedule saved. Weekly meal times are grouped in a single row.', 'success');
+    }catch(err){message(err.message,'error');}};
+    body.querySelectorAll('[data-toggle]').forEach(b=>b.onclick=async()=>{try{await api(`/api/schedules/${encodeURIComponent(b.dataset.toggle)}`,{method:'PATCH',body:JSON.stringify({enabled:b.dataset.enabled==='false'})});await renderSchedules();message('Schedule updated and activity recorded.','success');}catch(e){message(e.message,'error');}});
+    body.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>showScheduleDeleteDialog(b.dataset.delete, b.closest('tr')));
+    const checks=[...body.querySelectorAll('.schedule-row-check')];
+    const selectAll=body.querySelector('#select-all-schedules');
+    const bulkButton=body.querySelector('#bulk-delete-schedules');
+    const updateSelection=()=>{const count=checks.filter(c=>c.checked).length;bulkButton.disabled=!count;bulkButton.textContent=`Delete selected (${count})`;selectAll.checked=!!checks.length&&count===checks.length;selectAll.indeterminate=count>0&&count<checks.length;};
+    selectAll.onchange=()=>{checks.forEach(c=>c.checked=selectAll.checked);updateSelection();};
+    checks.forEach(c=>c.onchange=updateSelection);
+    bulkButton.onclick=()=>showBulkScheduleDeleteDialog(checks.filter(c=>c.checked).map(c=>c.value),checks.length);
+    paginateTable(body.querySelector('.panel table'),10);
+
+  }
+  // Refresh progress independently of the schedule form; only device-reported grams advance bars.
+  let lastLiveNotification='';
+  let liveNotificationInitialized=false;
+  let liveRefreshInFlight=false;
+  function feedingToast(text) {
+    document.getElementById('feeding-toast')?.remove();
+    const el=document.createElement('div');
+    el.id='feeding-toast';el.className='feeding-toast';el.setAttribute('role','alert');
+    el.innerHTML=`<span>${escapeHtml(text)}</span><button type="button" aria-label="Dismiss notification">×</button>`;
+    el.querySelector('button').onclick=()=>el.remove();
+    document.body.appendChild(el);
+  }
+  function progressPanel(d) {
+    const latest=d.latest;
+    const note=latest?`Latest command: ${escapeHtml(latest.status)} · ${escapeHtml(latest.source)} · ${fmtDate(latest.createdAt)}`:'No feeding commands recorded yet.';
+    
+const rows = (d.hogs || []).map(h => {
+  const actual = Number(h.actualGrams) || 0;
+  const target = Number(h.targetGrams) || 0;
+  const percent = target > 0
+    ? Math.min(100, Math.max(0, (actual / target) * 100))
+    : 0;
+
+  return `<div class="hog-progress-item">
+    <div class="hog-progress-top">
+      <strong>Hog ${h.hog}</strong>
+      ${statusBadge(h.status)}
+      <strong>${percent.toFixed(1)}%</strong>
+    </div>
+
+    <div class="hog-progress-track">
+      <div class="hog-progress-fill" style="width:${percent}%"></div>
+    </div>
+
+    <p><strong>Current Weight: ${(actual / 1000).toFixed(3)} kg</strong></p>
+    <p>Target Weight: ${(target / 1000).toFixed(3)} kg</p>
+
+    <small>
+      ${h.updatedAt
+        ? `Last update: ${fmtDate(h.updatedAt)}`
+        : 'Awaiting device measurement'}
+    </small>
+  </div>`;
+}).join('');
+
+    const history=d.history.filter(c=>c.source==='schedule').slice(0,10);
+    return `<section class="panel mt-20"><div class="panel-heading"><div><h2>Live feeding progress</h2><p>Measured by ESP32 and HX711. Percentages do not advance without sensor updates.</p></div>${statusBadge(d.schedulerEnabled?'Scheduler enabled':'Scheduler disabled')}</div><p class="form-note">${note} · Time zone: ${escapeHtml(d.timeZone)}</p><div class="hog-progress-grid">${rows}</div><h3 class="mt-20">Scheduled feeding execution history</h3><div class="table-scroll"><table><thead><tr><th>Queued at</th><th>Hog</th><th>Target</th><th>Result</th><th>Device note</th></tr></thead><tbody>${history.length?history.map(c=>`<tr><td>${fmtDate(c.createdAt)}</td><td>${escapeHtml((c.assignments||[]).filter(x=>x.enabled).map(x=>x.hog).join(', ')||'—')}</td><td>${escapeHtml((c.assignments||[]).filter(x=>x.enabled).map(x=>x.targetGrams+' g').join(', ')||'—')}</td><td>${statusBadge(c.status)}</td><td>${escapeHtml(c.deviceNote || (c.status==='failed' ? 'No device failure detail recorded' : '—'))}</td></tr>`).join(''):'<tr><td colspan="5">No scheduled execution yet. Saved schedules are recurring plans, not execution records.</td></tr>'}</tbody></table></div></section>`;
+  }
+  async function refreshFeedingProgress() {
+    if(page!=='schedules' || liveRefreshInFlight)return;
+    liveRefreshInFlight=true;
+    try {
+      const d=await api('/api/feeding-live');
+      const panel=document.getElementById('live-feeding-panel');
+      if(panel)panel.innerHTML=progressPanel(d);
+      // Establish a baseline on first load: historical failures must not trigger a new alert.
+      // Notify only when a command ID/status changes while this page is being observed.
+      const observed=d.active || d.latest;
+      const key=observed ? `${observed.id}:${observed.status}` : '';
+      if(!liveNotificationInitialized) {
+        lastLiveNotification=key;
+        liveNotificationInitialized=true;
+      } else if(key && key!==lastLiveNotification) {
+        lastLiveNotification=key;
+        if(observed.status==='claimed') {
+          message('Feeding command claimed by ESP32. Waiting for measured dispensing progress.','info');
+          feedingToast('Feeding command received. Monitoring Hog 1–3.');
+        } else if(observed.status==='completed') {
+          message('Feeding completed. Check measured grams and feeding records.','success');
+          feedingToast('Feeding completed.');
+        } else if(observed.status==='failed') {
+          const detail=observed.deviceNote || 'No device failure detail recorded.';
+          message('Feeding failed: '+detail,'error');
+          feedingToast('Feeding failed: '+detail);
+        }
+      }
+    }catch(e){const panel=document.getElementById('live-feeding-panel');if(panel)panel.textContent='Could not load live feeding progress: '+e.message;}
+    finally {liveRefreshInFlight=false;}
+  }
+  setInterval(refreshFeedingProgress,3000);
+  function showScheduleDeleteDialog(scheduleId, row) {
+    document.getElementById('schedule-delete-dialog')?.remove();
+    const pen = row?.children?.[1]?.textContent?.trim() || 'this feeding schedule';
+    const time = row?.children?.[0]?.textContent?.trim() || '';
+    const overlay = document.createElement('div');
+    overlay.id = 'schedule-delete-dialog';
+    overlay.className = 'permission-overlay schedule-delete-overlay';
+    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">Delete feeding schedule?</h2><p id="schedule-delete-description">Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete schedule</button></div></section>`;
+    document.body.appendChild(overlay);
+    const close = () => overlay.remove();
+    overlay.querySelector('#cancel-schedule-delete').onclick = close;
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+    const onKey = e => { if (e.key === 'Escape' && document.getElementById('schedule-delete-dialog')) { document.removeEventListener('keydown', onKey); close(); } };
+    document.addEventListener('keydown', onKey);
+    overlay.querySelector('#confirm-schedule-delete').onclick = async () => {
+      const cancelButton = overlay.querySelector('#cancel-schedule-delete');
+      const deleteButton = overlay.querySelector('#confirm-schedule-delete');
+      cancelButton.disabled = true;
+      deleteButton.disabled = true;
+      overlay.querySelector('.schedule-delete-dialog').innerHTML = `<div class="schedule-progress-wrap"><svg class="schedule-progress-ring" viewBox="0 0 100 100" role="img" aria-label="Deleting schedule progress"><circle class="schedule-progress-track" cx="50" cy="50" r="42"></circle><circle class="schedule-progress-value" cx="50" cy="50" r="42" id="schedule-progress-circle"></circle><text x="50" y="54" id="schedule-progress-number" text-anchor="middle">0%</text></svg></div><h2 id="schedule-delete-progress-title">Deleting schedule…</h2><p id="schedule-delete-progress-description">Please wait while the schedule is removed and the shared activity log is updated.</p>`;
+      const progressCircle = overlay.querySelector('#schedule-progress-circle');
+      const progressNumber = overlay.querySelector('#schedule-progress-number');
+      const circumference = 2 * Math.PI * 42;
+      progressCircle.style.strokeDasharray = String(circumference);
+      progressCircle.style.strokeDashoffset = String(circumference);
+      let animationFrame;
+      const startedAt = performance.now();
+      const animateProgress = now => {
+        const pct = Math.min(100, Math.round(((now - startedAt) / 480) * 100));
+        progressNumber.textContent = `${pct}%`;
+        progressCircle.style.strokeDashoffset = String(circumference * (1 - pct / 100));
+        if (pct < 100) animationFrame = requestAnimationFrame(animateProgress);
+      };
+      animationFrame = requestAnimationFrame(animateProgress);
+      try {
+        await Promise.all([
+          api(`/api/schedules/${encodeURIComponent(scheduleId)}`, { method: 'DELETE' }),
+          new Promise(resolve => setTimeout(resolve, 500))
+        ]);
+        cancelAnimationFrame(animationFrame);
+        progressNumber.textContent = '100%';
+        progressCircle.style.strokeDashoffset = '0';
+        await renderSchedules();
+        showScheduleDeleteResult(overlay, true, 'Schedule deleted successfully', 'The schedule was removed from Firebase. The action has been recorded in the Dashboard shared activity feed.');
+      } catch (err) {
+        cancelAnimationFrame(animationFrame);
+        showScheduleDeleteResult(overlay, false, 'Could not delete schedule', err.message || 'Please try again.');
+      }
+    };
+    overlay.querySelector('#cancel-schedule-delete').focus();
+  }
+
+  function showBulkScheduleDeleteDialog(ids, totalCount) {
+    if (!ids.length) return;
+    document.getElementById('schedule-delete-dialog')?.remove();
+    const overlay=document.createElement('div');
+    overlay.id='schedule-delete-dialog';
+    overlay.className='permission-overlay schedule-delete-overlay';
+    const all=ids.length===totalCount;
+    overlay.innerHTML=`<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">${all?'Delete all schedules?':'Delete selected schedules?'}</h2><p>This will permanently delete <strong>${ids.length}</strong> ${ids.length===1?'schedule':'schedules'} from Firebase. This cannot be undone. Existing feeding history is not deleted.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete ${ids.length}</button></div></section>`;
+    document.body.appendChild(overlay);
+    let busy=false;
+    const close=()=>{if(!busy)overlay.remove();};
+    overlay.querySelector('#cancel-schedule-delete').onclick=close;
+    overlay.addEventListener('click',e=>{if(e.target===overlay)close();});
+    const keyHandler=e=>{if(e.key==='Escape'&&document.getElementById('schedule-delete-dialog'))close();};
+    document.addEventListener('keydown',keyHandler);
+    const observer=new MutationObserver(()=>{if(!document.body.contains(overlay)){document.removeEventListener('keydown',keyHandler);observer.disconnect();}});
+    observer.observe(document.body,{childList:true});
+    overlay.querySelector('#confirm-schedule-delete').onclick=async()=>{
+      busy=true;
+      const dialog=overlay.querySelector('.schedule-delete-dialog');
+      dialog.setAttribute('aria-busy','true');
+      dialog.innerHTML=`<div class="schedule-progress-wrap"><svg class="schedule-progress-ring" viewBox="0 0 100 100" role="img" aria-label="Schedule deletion progress"><circle class="schedule-progress-track" cx="50" cy="50" r="42"></circle><circle class="schedule-progress-value" cx="50" cy="50" r="42" id="schedule-progress-circle"></circle><text x="50" y="54" id="schedule-progress-number" text-anchor="middle">0%</text></svg></div><h2>Deleting schedules…</h2><p id="bulk-delete-detail" aria-live="polite">0 of ${ids.length} deleted</p>`;
+      const ring=dialog.querySelector('#schedule-progress-circle'),num=dialog.querySelector('#schedule-progress-number'),detail=dialog.querySelector('#bulk-delete-detail');
+      const circumference=2*Math.PI*42;
+      ring.style.strokeDasharray=String(circumference);
+      const progress=n=>{const percent=Math.round(n/ids.length*100);num.textContent=`${percent}%`;ring.style.strokeDashoffset=String(circumference*(1-percent/100));detail.textContent=`${n} of ${ids.length} deleted`;};
+      progress(0);
+      let deleted=0,failed=0;
+      for(const id of ids){
+        try{await api(`/api/schedules/${encodeURIComponent(id)}`,{method:'DELETE'});deleted++;}
+        catch(e){failed++;}
+        progress(deleted+failed);
+      }
+      // Percentage represents processed requests, not fabricated server progress.
+      try{await renderSchedules();}catch(e){}
+      dialog.removeAttribute('aria-busy');
+      showScheduleDeleteResult(overlay,failed===0,failed?'Some schedules could not be deleted':'Schedules deleted successfully',`${deleted} deleted${failed?`, ${failed} failed. Please refresh and retry failed schedules.`:'. Changes are recorded in shared activity.'}`);
+    };
+    overlay.querySelector('#cancel-schedule-delete').focus();
+  }
+
+  function showScheduleDeleteResult(overlay, success, title, detail) {
+    const dialog = overlay.querySelector('.schedule-delete-dialog');
+    dialog.setAttribute('role', success ? 'dialog' : 'alertdialog');
+    dialog.removeAttribute('aria-describedby');
+    dialog.innerHTML = `<div class="permission-icon ${success ? 'schedule-delete-success-icon' : 'schedule-delete-icon'}">${success ? '✓' : '!'}</div><h2 id="schedule-delete-result-title">${escapeHtml(title)}</h2><p>${escapeHtml(detail)}</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn ${success ? 'btn-primary' : 'btn-light'}" id="close-schedule-delete-result">${success ? 'Done' : 'Close'}</button></div>`;
+    overlay.querySelector('#close-schedule-delete-result').onclick = () => overlay.remove();
+    overlay.querySelector('#close-schedule-delete-result').focus();
+  }
+
+  async function renderDevice() {
+    const version = routeVersion;
+    const d=await api('/api/summary');
+    if (version !== routeVersion) return;
+    const raw=d.feedStock.raw; const stockFields=raw&&typeof raw==='object'?Object.entries(raw):raw===null?[]:[['Reading',raw]];
+    body.innerHTML=`<div class="metric-grid device-metric-grid">${metric('Feeder status',statusBadge(d.device.online?'Online':'Offline'),d.device.lastSeen?`Last seen ${fmtDate(d.device.lastSeen)}`:'Last-seen time not supplied','⌁')}${metric('Last successful sync',d.device.lastSyncAt?fmtDate(d.device.lastSyncAt):'Not reported','Latest confirmed communication with Firebase','↻')}</div><div class="content-grid"><section class="panel"><div class="panel-heading"><div><h2>Feeder connection</h2><p>Connectivity is based on the device-status fields received from Firebase.</p></div>${statusBadge(d.device.online?'Online':'Offline')}</div><div class="detail-list spacious"><div><span>Device identifier</span><strong>${escapeHtml(val(d.device,['deviceId','id','name'])||'Not provided')}</strong></div><div><span>Last seen</span><strong>${fmtDate(d.device.lastSeen)}</strong></div><div><span>Signal strength (RSSI)</span><strong>${val(d.device,['rssi','RSSI'])===null?'Not provided':`${escapeHtml(val(d.device,['rssi','RSSI']))} dBm`}</strong></div><div><span>Firmware version</span><strong>${escapeHtml(val(d.device,['firmwareVersion','firmware'])||'Not provided')}</strong></div><div><span>Backup battery</span><strong>${val(d.device,['batteryVoltage'])===null?'Not reported':`${escapeHtml(Number(d.device.batteryVoltage).toFixed(2))} V`}</strong></div><div><span>Backup power active</span><strong>${d.device.backupPowerActive===true?'Yes':d.device.backupPowerActive===false?'No':'Not reported'}</strong></div><div><span>Pending offline events</span><strong>${val(d.device,['pendingEvents'])===null?'Not reported':escapeHtml(d.device.pendingEvents)}</strong></div><div><span>Last successful sync</span><strong>${fmtDate(d.device.lastSyncAt)}</strong></div></div></section><section class="panel"><div class="panel-heading"><div><h2>Feed-stock readings</h2><p>Displayed only when the hardware sends actual measurements.</p></div></div>${stockFields.length?`<div class="detail-list">${stockFields.map(([k,v])=>`<div><span>${escapeHtml(k)}</span><strong>${escapeHtml(typeof v==='object'?JSON.stringify(v):v)}</strong></div>`).join('')}</div>`:emptyState('Feed-stock measurement unavailable','No feed-stock sensor data has been received. This is not an indication that the hopper is empty.')}</section></div>`;
+  }
+  function paginateTableLikeEvents(list, pageSize=5) {
+    if (!list) return;
+    const rows = [...list.children];
+    if (rows.length <= pageSize) return;
+    let page = 1;
+    const total = Math.ceil(rows.length/pageSize);
+    const nav = document.createElement('nav');
+    nav.className = 'history-pagination';
+    nav.setAttribute('aria-label','Alert history pages');
+    list.after(nav);
+    function draw() {
+      rows.forEach((r,i)=>{r.hidden = i < (page-1)*pageSize || i >= page*pageSize;});
+      nav.replaceChildren();
+      const info=document.createElement('span');info.className='history-page-summary';
+      info.textContent=`Showing ${(page-1)*pageSize+1}–${Math.min(page*pageSize,rows.length)} of ${rows.length}`;
+      nav.append(info);
+      const controls=document.createElement('div');controls.className='history-page-buttons';
+      function button(label,next,disabled=false,active=false) {
+        const b=document.createElement('button');b.type='button';b.className='history-page-button'+(active?' active':'');
+        b.textContent=label;b.disabled=disabled;if(active)b.setAttribute('aria-current','page');
+        b.onclick=()=>{page=next;draw();};controls.append(b);
+      }
+      button('‹',Math.max(1,page-1),page===1);
+      const start=Math.max(1,Math.min(page-2,total-4));
+      for(let i=start;i<=Math.min(total,start+4);i++)button(String(i),i,false,i===page);
+      button('›',Math.min(total,page+1),page===total);
+      nav.append(controls);
+    }
+    draw();
+  }
+  async function renderAlerts() {
+    const version = routeVersion;
+    const d=await api('/api/alerts');
+    if (version !== routeVersion) return;
+    const markup=`<div class="content-grid"><section class="panel"><div class="panel-heading"><div><h2>Send a farm announcement</h2><p>Save an announcement to Firebase and trigger automatic push notifications for registered Android devices.</p></div></div><form id="notification-form" class="form-stack"><label>Type<select id="notification-type"><option value="info">Information</option><option value="success">Success</option><option value="warning">Warning</option><option value="danger">Alert</option><option value="unknown">Unknown</option></select></label><label>Title<input id="notification-title" maxlength="120" required placeholder="Enter title"></label><label>Message<textarea id="notification-message" rows="4" maxlength="1000" required placeholder="Enter message"></textarea></label><button class="btn btn-primary btn-wide">Send announcement →</button></form><p class="form-note">Announcements are stored in Firebase. Android push delivery is handled automatically by the running notification service. Delivery depends on device connectivity and notification settings.</p></section><section class="panel" id="announcement-events"><div class="panel-heading"><div><h2>Rule-based events & notifications</h2><p>Events currently stored in Firebase</p></div></div>${d.alerts.length?`<div class="event-list">${d.alerts.map(a=>`<div class="event-row"><span class="event-dot ${escapeHtml(a.type||'info')}"></span><div><strong>${escapeHtml(val(a,['title','rule','type','name'])||a.source||'Event')}</strong><p>${escapeHtml(val(a,['message','description','details'])||'No details stored.')}</p><small>${escapeHtml(a.source||'system')} · ${fmtDate(val(a,['timestamp','createdAt','time']))}</small></div>${statusBadge(val(a,['status'])||'Recorded')}</div>`).join('')}</div>`:emptyState('No alerts recorded','Low-feed, connectivity, or feeding anomaly events will appear after the system records them.')}</section></div>`;
+    const existing = body.querySelector('#announcement-events');
+    if (existing) { const temp = document.createElement('template'); temp.innerHTML = markup; existing.replaceWith(temp.content.querySelector('#announcement-events')); } else { body.innerHTML = markup; }
+    paginateTableLikeEvents(body.querySelector('.event-list'), 5);
+    const form = document.getElementById('notification-form');
+    if (!form.onsubmit) form.onsubmit=async e=>{e.preventDefault(); const button=form.querySelector('button'); if(button.disabled)return; button.disabled=true; const fields=[...form.querySelectorAll('input,select,textarea')]; fields.forEach(f=>f.disabled=true); try{await api('/api/notifications',{method:'POST',body:JSON.stringify({type:fields[0].value,title:fields[1].value,message:fields[2].value})}); if(!form.isConnected)return; form.reset(); message('Announcement saved. Automatic push delivery is handled by the notification service.','success'); await renderAlerts();}catch(err){if(form.isConnected)message(err.message,'error');}finally{button.disabled=false;fields.forEach(f=>f.disabled=false);}};
+  }
+  async function renderReports() {
+    const version = routeVersion;
+    const d=await api('/api/feeding-records');
+    if (version !== routeVersion) return;
+    body.innerHTML=`<section class="panel"><div class="panel-heading"><div><h2>Feeding activity report</h2><p>Export records received from the IoT system.</p></div><button class="btn btn-primary" id="export-all">Export PDF ↓</button></div><div class="metric-grid compact">${metric('Total records',d.records.length,'Currently available records','▤')}${metric('Latest record',d.records.length?fmtDate(val(d.records[0],['timestamp','createdAt','date','time'])):'No data','Most recent timestamp available','◷')}</div><div class="table-scroll"><table><thead><tr><th>Recorded at</th><th>Tray / destination</th><th>Feed dispensed</th><th>Target</th><th>Status</th></tr></thead><tbody>${recordRows(d.records)}</tbody></table></div></section><section class="panel mt-20"><div class="panel-heading"><div><h2>Report notes</h2><p>Data limitations</p></div></div><p class="muted">Reports use recorded feed-dispensing events. They do not represent individual hog consumption unless individual intake is separately measured. Use Export PDF to generate a formal printable report with the farm logo and recorded dispensing measurements.</p></section>`;
+    document.getElementById('export-all').onclick=()=>exportPdfReport('Feeding Activity Report',d.records);
+  }
+
+  async function renderDeviceSettings() {
+    const version = routeVersion;
+    if (!mayAccess('device-settings')) { body.innerHTML = `<section class="panel">${emptyState('Admin access required','Only users with the Admin role can configure the IoT device. Return to the dashboard or contact your system administrator if you need access.')}</section>`; showAdminOnlyDialog(true); return; }
+    const [health, data] = await Promise.all([
+      fetch('/api/health').then(r=>r.json()),
+      api('/api/device-config')
+    ]);
+    if (version !== routeVersion) return;
+    const cfg = data.config || {};
+    const status = data.deviceStatus || {};
+    const commands = data.commands || [];
+    body.innerHTML = `
+      <section class="panel mt-20"><div class="panel-heading"><div><h2>Controller details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device identifier',val(status,['deviceId','id','name'])],['Signal strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware version',val(status,['firmwareVersion','firmware'])],['Backup battery (V)',status.batteryVoltage],['Backup power active',status.backupPowerActive],['Pending offline events',status.pendingEvents],['Last successful sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div><span>${k}</span><strong>${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
+      <div class="content-grid">
+        <section class="panel"><div class="panel-heading"><div><h2>Remote configuration</h2><p>Changes are saved as desired settings for the device.</p></div>${statusBadge(cfg.updatedAt?'Configured':'Defaults')}</div>
+          <form id="device-config-form" class="form-stack">
+            <label>Device display name<input id="cfg-name" maxlength="80" value="${escapeHtml(cfg.deviceName||'Enriquez ESP32 Feeder')}" required></label>
+            <label>Device identifier<input id="cfg-id" maxlength="80" value="${escapeHtml(cfg.deviceId||'enriquez-feeder-01')}" required></label>
+            <label>Low feed alert threshold (%)<input id="cfg-threshold" type="number" min="1" max="100" value="${escapeHtml(cfg.lowFeedThresholdPercent??20)}" required></label>
+            <label>Status reporting interval (seconds)<input id="cfg-interval" type="number" min="10" max="3600" step="5" value="${escapeHtml(cfg.statusReportIntervalSeconds??60)}" required></label>
+            <button class="btn btn-primary btn-wide" type="submit">Save remote settings →</button>
+          </form>
+          <p class="form-note">Last saved: ${fmtDate(cfg.updatedAt)}${cfg.updatedByName?` by ${escapeHtml(cfg.updatedByName)} (Admin)`:''}. Settings are not confirmed as applied until firmware reports an acknowledgement.</p>
+        </section>
+        <section class="panel"><div class="panel-heading"><div><h2>Remote maintenance requests</h2><p>Requests are queued for compatible firmware to process.</p></div></div>
+          <div class="form-stack">
+            <button class="btn btn-light" id="cmd-status">Request status refresh</button>
+            <button class="btn btn-light" id="cmd-reconnect">Request Wi-Fi reconnect</button>
+            <button class="btn btn-light" id="cmd-restart">Request device restart</button>
+          </div>
+          <p class="form-note">Only use restart when the firmware explicitly supports it and the device is safe to restart. A queued request does not prove the device received or executed it.</p>
+        </section>
+      </div>
+      <section class="panel mt-20"><div class="panel-heading"><div><h2>Recent remote requests</h2><p>Newest requests and their current stored status</p></div></div>
+        ${commands.length?`<div class="table-scroll"><table><thead><tr><th>Requested</th><th>Action</th><th>Requested by</th><th>Status</th></tr></thead><tbody>${commands.map(c=>`<tr><td>${fmtDate(c.createdAt)}</td><td>${escapeHtml(c.type||'Request')}</td><td>${escapeHtml(c.createdByName||c.createdByEmail||'Admin')}<br><small>${escapeHtml(c.createdByRole||'Admin')}</small></td><td>${statusBadge(c.status||'pending')}</td></tr>`).join('')}</tbody></table></div>`:emptyState('No maintenance requests','Requests created here will appear after they are stored in Firebase.')}
+      </section>
+`;
+    mountUserManagement();
+    document.getElementById('device-config-form').onsubmit=async e=>{
+      e.preventDefault();
+      const payload={deviceName:document.getElementById('cfg-name').value.trim(),deviceId:document.getElementById('cfg-id').value.trim(),lowFeedThresholdPercent:Number(document.getElementById('cfg-threshold').value),statusReportIntervalSeconds:Number(document.getElementById('cfg-interval').value)};
+      try { await api('/api/device-config',{method:'PUT',body:JSON.stringify(payload)}); message('Remote settings saved to Firebase. The ESP32 must support deviceConfig before these settings can be applied to the physical device.','success'); await renderDeviceSettings(); }
+      catch(err){message(err.message,'error');}
+    };
+    const queueCommand=async(type)=>{
+      const labels={request_status:'Request status refresh',reconnect_wifi:'Request Wi-Fi reconnect',restart_device:'Request device restart'};
+      const done=await adminActionDialog({title:labels[type],detail:'Queue a maintenance request. Execution requires compatible ESP32 firmware; restart only when safe.',action:'Queue request',pending:'Saving request…',run:async()=>{await api('/api/device-commands',{method:'POST',body:JSON.stringify({type})});return 'Request queued in Firebase. Device execution is not confirmed.';}});
+      if(done && page==='device-settings') await renderDeviceSettings();
+    };
+    document.getElementById('cmd-status').onclick=()=>queueCommand('request_status');
+    document.getElementById('cmd-reconnect').onclick=()=>queueCommand('reconnect_wifi');
+    document.getElementById('cmd-restart').onclick=()=>queueCommand('restart_device');
+  }
+
+  function adminActionDialog({title,detail,action,pending,run}) {
+    return new Promise(resolve=>{
+      const dialog=document.createElement('dialog'); dialog.className='admin-action-dialog';
+      dialog.setAttribute('aria-labelledby','admin-action-title');
+      dialog.innerHTML=`<div class="admin-action-icon" aria-hidden="true">↗</div><h2 id="admin-action-title"></h2><p class="admin-action-detail"></p><progress max="100" value="0" aria-label="Request progress"></progress><p class="admin-action-status" role="status" aria-live="polite"></p><div class="admin-action-buttons"><button type="button" class="btn btn-light">Cancel</button><button type="button" class="btn btn-primary"></button></div>`;
+      const heading=dialog.querySelector('h2'), description=dialog.querySelector('.admin-action-detail'), status=dialog.querySelector('.admin-action-status'), progress=dialog.querySelector('progress'), [cancel,confirmButton]=dialog.querySelectorAll('button');
+      heading.textContent=title; description.textContent=detail; confirmButton.textContent=action; status.textContent='Review before confirming.';
+      let busy=false, success=false;
+      dialog.addEventListener('cancel',e=>{if(busy)e.preventDefault();});
+      dialog.addEventListener('close',()=>{dialog.remove();resolve(success);},{once:true});
+      cancel.onclick=()=>dialog.close();
+      confirmButton.onclick=async()=>{
+        if(busy)return; busy=true; cancel.disabled=confirmButton.disabled=true; progress.removeAttribute('value'); status.textContent=pending;
+        try {status.textContent=await run(); success=true; progress.value=100; heading.textContent='Request successful'; dialog.dataset.result='success';}
+        catch(err){status.textContent=err.message||'Request failed. Refresh to verify the saved state.';progress.value=0;heading.textContent='Request not confirmed';dialog.dataset.result='error';}
+        finally {busy=false;cancel.hidden=true;confirmButton.disabled=false;confirmButton.textContent='Done';confirmButton.onclick=()=>dialog.close();confirmButton.focus();}
+      };
+      document.body.append(dialog);dialog.showModal();cancel.focus();
+    });
+  }
+  function mountUserManagement() {
+    if (role === 'Admin' && page === 'device-settings') {
+      const panel = document.createElement('section');
+      panel.className = 'panel mt-20';
+      panel.innerHTML = `<div class="panel-heading"><div><h2>User management</h2><p>Assign registered accounts to farm roles. Administrator access only.</p></div><button class="btn btn-light" id="users-refresh">Refresh accounts</button></div><p class="form-note">Assign roles after verifying account ownership. Existing Admin accounts are protected.</p><p id="users-feedback" role="status" aria-live="polite"></p><div id="users-list" class="form-stack"></div><button class="btn btn-light" id="users-next" hidden>Next accounts</button>`;
+      body.querySelector('.content-grid').after(panel);
+      panel.classList.add('user-management-panel');
+      const list = panel.querySelector('#users-list'), feedback = panel.querySelector('#users-feedback'), next = panel.querySelector('#users-next'), refresh = panel.querySelector('#users-refresh');
+      let token = null, busy = false;
+      async function loadUsers(pageToken) {
+        if (busy) return;
+        busy = true; refresh.disabled = next.disabled = true; feedback.textContent = 'Loading accounts…';
+        try {
+          const data = await api('/api/admin/users' + (pageToken ? '?pageToken='+encodeURIComponent(pageToken) : ''));
+          list.replaceChildren(); token = data.nextPageToken; next.hidden = !token;
+          for (const account of data.users) {
+            const row = document.createElement('div'); row.className = 'admin-user-row';
+            const identity = document.createElement('strong'); identity.textContent = account.email || account.uid;
+            const select = document.createElement('select'); select.setAttribute('aria-label','Role for '+identity.textContent);
+            for (const value of ['Farm Worker','Farm Owner','Admin']) { const option = new Option(value,value); select.add(option); }
+            select.value = account.role;
+            const save = document.createElement('button'); save.className='btn btn-primary'; save.textContent='Save role';
+            const locked = account.uid === currentUser.uid || account.role === 'Admin' || account.disabled;
+            select.disabled = save.disabled = locked; if(locked) save.textContent = account.disabled ? 'Disabled account' : 'Protected Admin';
+            save.onclick = async () => {
+              if(select.value === account.role) return;
+              const chosen = select.value;
+              save.disabled = select.disabled = true;
+              refresh.disabled = next.disabled = true; busy = true;
+              try {
+                await adminActionDialog({title:'Change account role', detail:identity.textContent+' · '+account.role+' → '+chosen, action:'Save role', pending:'Saving role to Firebase…', run:async()=>{
+                  const result = await api('/api/admin/users/'+encodeURIComponent(account.uid)+'/role',{method:'PUT',body:JSON.stringify({role:chosen})});
+                  account.role=chosen; feedback.textContent=result.message; return result.message;
+                }});
+              } finally {select.value=account.role; save.disabled=select.disabled=account.role==='Admin'; if(account.role==='Admin'){save.textContent='Protected Admin';remove.disabled=true;} busy=false; refresh.disabled=next.disabled=false;}
+
+            };
+            const remove=document.createElement('button'); remove.className='btn btn-danger-outline'; remove.textContent='Delete account'; remove.disabled=account.uid===currentUser.uid||account.role==='Admin';
+            remove.onclick=async()=>{if(busy)return; busy=true; try {const done=await adminActionDialog({title:'Delete account permanently',detail:identity.textContent+' — remove sign-in access, role, registered notification devices and active schedules. Historical records remain. Check for feeding in progress first.',action:'Delete account',pending:'Removing account…',run:async()=>{const result=await api('/api/admin/users/'+encodeURIComponent(account.uid),{method:'DELETE'});return result.message;}}); if(done)row.remove();}finally{busy=false;}};
+            row.append(identity,select,save,remove); list.append(row);
+          }
+          feedback.textContent = data.users.length ? 'Showing '+data.users.length+' accounts.' : 'No accounts found.';
+        } catch(err) { feedback.textContent=err.message; }
+        finally {busy=false; refresh.disabled=next.disabled=false;}
+      }
+      refresh.onclick=()=>loadUsers(null); next.onclick=()=>loadUsers(token); loadUsers(null);
+    }
+  }
+  async function renderSettings() {
+    const user=currentUser;
+    body.innerHTML=`<div class="content-grid"><section class="panel"><div class="panel-heading"><div><h2>Account</h2><p>Signed-in account details</p></div></div><div class="profile-block"><div class="profile-avatar">${escapeHtml((user.displayName||user.email||"EF").slice(0,2).toUpperCase())}</div><div><strong>${escapeHtml(user.displayName||user.email||'Signed-in user')}</strong><p>${escapeHtml(user.email||'')}</p><span class="profile-account-tag">Signed in</span></div></div><div class="account-overview"><div class="account-overview-item"><span class="account-overview-icon">✓</span><span><strong id="email-verification-state">Checking email…</strong><small>Email verification</small></span></div><div class="account-overview-item"><span class="account-overview-icon role">♙</span><span><strong>${escapeHtml(user.role||'User')}</strong><small>Assigned access role</small></span></div></div><section class="email-verification-panel"><p>Verify ownership of your email address to help protect your account.</p><div class="email-verification-actions"><button type="button" class="btn btn-primary" id="verify-email-open">Verify email</button><button type="button" class="btn btn-light" id="verify-email-check">Check status</button></div><form id="verify-email-form" hidden><label for="verify-email-password">Current password</label><input id="verify-email-password" type="password" autocomplete="current-password" required><button class="btn btn-primary" type="submit">Send verification email</button></form><p id="verify-email-feedback" role="status" aria-live="polite"></p></section><div class="account-section-label">ACCOUNT ACTIONS</div><div class="account-action-list"><button class="account-action-row" type="button" id="open-password-change"><span class="account-action-symbol">🔒</span><span><strong>Change password</strong><small>Update your login credentials securely</small></span><span class="account-action-chevron">›</span></button><button class="account-action-row" type="button" id="send-password-reset"><span class="account-action-symbol">✉</span><span><strong>Send password reset email</strong><small>Receive a reset link in your inbox</small></span><span class="account-action-chevron">›</span></button><button class="account-action-row" type="button" id="copy-account-email"><span class="account-action-symbol">▣</span><span><strong>Copy email address</strong><small>Copy your signed-in email</small></span><span class="account-action-chevron">›</span></button></div><p class="account-copy-status" id="account-copy-status" role="status" aria-live="polite"></p><dialog class="account-password-dialog" id="account-password-dialog" aria-labelledby="account-password-title"><div class="account-dialog-header"><div class="account-dialog-symbol">🔒</div><div><h3 id="account-password-title">Change password</h3><p>Protect your account with a new password.</p></div><button type="button" class="account-dialog-close" id="account-password-close" aria-label="Close password dialog">×</button></div><form class="account-password-form" id="account-password-form"><label for="account-current-password">Current password</label><div class="account-password-field"><input type="password" id="account-current-password" autocomplete="current-password" required><button type="button" class="account-visibility-toggle" data-target="account-current-password" aria-label="Show current password" aria-pressed="false">Show</button></div><label for="account-new-password">New password</label><div class="account-password-field"><input type="password" id="account-new-password" autocomplete="new-password" minlength="10" required><button type="button" class="account-visibility-toggle" data-target="account-new-password" aria-label="Show new password" aria-pressed="false">Show</button></div><label for="account-confirm-password">Confirm new password</label><div class="account-password-field"><input type="password" id="account-confirm-password" autocomplete="new-password" required><button type="button" class="account-visibility-toggle" data-target="account-confirm-password" aria-label="Show confirmation password" aria-pressed="false">Show</button></div><div class="account-password-guidance">Use at least 10 characters, one uppercase letter, one number, and one symbol.</div><p class="account-form-feedback" id="account-password-feedback" role="status" aria-live="polite"></p><div class="account-dialog-actions"><button class="btn btn-light" type="button" id="cancel-password-change">Cancel</button><button class="btn btn-primary" type="submit" id="account-password-submit">Save new password</button></div></form></dialog></section><section class="panel report-preferences"><div class="panel-heading"><div><h2>Display &amp; report preferences</h2><p>Personalize records and exported reports</p></div><span class="profile-account-tag">Browser preferences</span></div><div class="form-stack"><label>Time display<select id="pref-time"><option value="12">12-hour format</option><option value="24">24-hour format</option></select></label><label>Records per page<select id="pref-page"><option value="10">10 records</option><option value="25">25 records</option><option value="50">50 records</option></select></label><label>PDF report layout<select id="pref-report"><option value="detailed">Detailed report</option><option value="compact">Compact report</option></select></label><button type="button" class="btn btn-primary" id="save-report-prefs">Save preferences</button><span id="pref-saved" role="status" aria-live="polite" class="form-note">Preferences apply in this browser only.</span></div></section></div><section class="panel mt-20"><div class="panel-heading"><div><h2>Appearance</h2><p>Customize this browser without changing feeder settings.</p></div></div><div class="form-stack"><label>Theme<select id="theme-choice"><option value="light">Light mode</option><option value="dark">Dark mode</option></select></label></div><p class="form-note">Appearance preferences are saved only in this browser.</p></section><section class="panel mt-20 settings-resources"><div class="panel-heading"><div><h2>Help & information</h2><p>Learn about the farm monitoring system and how to use it.</p></div></div><div class="settings-action-grid"><button class="settings-action" id="about-system" type="button"><span class="settings-action-icon">ⓘ</span><span><strong>About this system</strong><small>Project purpose and supported features</small></span><span aria-hidden="true">›</span></button><button class="settings-action" id="help-system" type="button"><span class="settings-action-icon">?</span><span><strong>Help & user guide</strong><small>Monitoring, feeding records and alerts</small></span><span aria-hidden="true">›</span></button><button class="settings-action" id="privacy-system" type="button"><span class="settings-action-icon">♧</span><span><strong>Data & safety information</strong><small>Measurement limits and account protection</small></span><span aria-hidden="true">›</span></button></div></section><dialog class="info-dialog" id="system-info-dialog" aria-labelledby="info-dialog-title"><div class="info-dialog-head"><h2 id="info-dialog-title"></h2><button type="button" class="info-dialog-close" id="info-dialog-close" aria-label="Close dialog">×</button></div><div id="info-dialog-body" class="info-dialog-body"></div><div class="info-dialog-actions"><button type="button" class="btn btn-primary" id="info-dialog-done">Got it</button></div></dialog>`;
+    const verifyState=document.getElementById('email-verification-state');
+    const verifyOpen=document.getElementById('verify-email-open');
+    const verifyCheck=document.getElementById('verify-email-check');
+    const verifyForm=document.getElementById('verify-email-form');
+    const verifyFeedback=document.getElementById('verify-email-feedback');
+    function displayVerification(verified){
+      verifyState.textContent=verified?'Email verified':'Email not verified';
+      verifyState.dataset.verified=String(verified);
+      verifyOpen.hidden=verified; if(verified){verifyForm.hidden=true;verifyForm.reset();}
+    }
+    async function checkVerification(){
+      verifyCheck.disabled=true;
+      try{const result=await api('/api/account/email-verification');displayVerification(result.verified);verifyFeedback.textContent=result.verified?'Your email ownership is verified.':'Your email has not been verified yet.';}
+      catch(err){verifyState.textContent='Verification unavailable';verifyFeedback.textContent=err.message;}
+      finally{verifyCheck.disabled=false;}
+    }
+    verifyOpen.onclick=()=>{verifyForm.hidden=!verifyForm.hidden;if(!verifyForm.hidden)verifyForm.querySelector('input').focus();else verifyForm.reset();};
+    verifyCheck.onclick=checkVerification;
+    verifyForm.onsubmit=async event=>{
+      event.preventDefault();const button=verifyForm.querySelector('button');button.disabled=true;verifyFeedback.textContent='Sending verification email…';
+      try{const result=await api('/api/account/email-verification',{method:'POST',body:JSON.stringify({password:verifyForm.querySelector('input').value})});displayVerification(result.verified);verifyFeedback.textContent=result.message||'Your email is already verified.';verifyForm.hidden=true;}
+      catch(err){verifyFeedback.textContent=err.message;}
+      finally{verifyForm.reset();button.disabled=false;}
+    };
+    void checkVerification();
+    const preferenceDefaults={time:'12',page:'10',report:'detailed'};
+    for(const [key,defaultValue] of Object.entries(preferenceDefaults)){
+      const el=document.getElementById('pref-'+key);
+      const saved=localStorage.getItem('enriquez-pref-'+key)||defaultValue;
+      el.value=[...el.options].some(o=>o.value===saved)?saved:defaultValue;
+    }
+    // Audit settings actions for Admin/Farm Owner visibility; never send secrets.
+    const recordSettingsActivity = async kind => {
+      try { await api('/api/account/settings-activity', {method:'POST',body:JSON.stringify({kind})}); }
+      catch (err) { console.warn('Settings audit unavailable:', err.message); }
+    };
+    document.getElementById('save-report-prefs').onclick=async()=>{
+      for(const key of Object.keys(preferenceDefaults))localStorage.setItem('enriquez-pref-'+key,document.getElementById('pref-'+key).value);
+      document.getElementById('pref-saved').textContent='Preferences saved. They will apply when you next open Feeding Records or export a report.';
+      await recordSettingsActivity('report_preferences');
+    };
+    const themeChoice=document.getElementById('theme-choice');themeChoice.value=localStorage.getItem('enriquez-theme')==='dark'?'dark':'light';
+    themeChoice.onchange=()=>{localStorage.setItem('enriquez-theme',themeChoice.value);applyTheme(themeChoice.value);syncThemeButton();void recordSettingsActivity('theme');};
+    const copyEmailButton=document.getElementById('copy-account-email');
+    copyEmailButton.onclick=async()=>{
+      const feedback=document.getElementById('account-copy-status');
+      try {
+        if(!user.email) throw new Error('Email unavailable');
+        await navigator.clipboard.writeText(user.email);
+        feedback.textContent='Email copied';
+      } catch {
+        feedback.textContent='Copy unavailable; select the email above';
+      }
+    };
+    const passwordDialog=document.getElementById('account-password-dialog');
+    const passwordForm=document.getElementById('account-password-form');
+    const passwordFeedback=document.getElementById('account-password-feedback');
+    const closePasswordDialog=()=>{passwordDialog.close();passwordForm.reset();passwordFeedback.textContent='';passwordDialog.querySelectorAll('.account-visibility-toggle').forEach(button=>{const input=document.getElementById(button.dataset.target);input.type='password';button.textContent='Show';button.setAttribute('aria-pressed','false');button.setAttribute('aria-label','Show '+input.id.replace('account-','').replaceAll('-',' '));});};
+    document.getElementById('open-password-change').onclick=()=>{passwordFeedback.textContent='';passwordDialog.showModal();document.getElementById('account-current-password').focus();};
+    document.getElementById('cancel-password-change').onclick=closePasswordDialog;
+    document.getElementById('account-password-close').onclick=closePasswordDialog;
+    passwordDialog.addEventListener('cancel',event=>{event.preventDefault();closePasswordDialog();});
+    passwordDialog.querySelectorAll('.account-visibility-toggle').forEach(button=>button.addEventListener('click',()=>{const input=document.getElementById(button.dataset.target);const visible=input.type==='password';input.type=visible?'text':'password';button.textContent=visible?'Hide':'Show';button.setAttribute('aria-pressed',String(visible));button.setAttribute('aria-label',(visible?'Hide ':'Show ')+input.id.replace('account-','').replaceAll('-',' '));}));
+    passwordForm.onsubmit=async(event)=>{
+      event.preventDefault();
+      const currentPassword=document.getElementById('account-current-password').value;
+      const newPassword=document.getElementById('account-new-password').value;
+      const confirmation=document.getElementById('account-confirm-password').value;
+      if(newPassword!==confirmation){passwordFeedback.textContent='New passwords do not match.';return;}
+      if(newPassword.length<10||!/[A-Z]/.test(newPassword)||!/[0-9]/.test(newPassword)||!/[^A-Za-z0-9\s]/.test(newPassword)){passwordFeedback.textContent='Password does not meet the security requirements.';return;}
+      const submit=document.getElementById('account-password-submit');submit.disabled=true;passwordFeedback.textContent='Updating password…';
+      try{
+        const response=await fetch('/api/account/change-password',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword,newPassword})});
+        const data=await response.json();
+        if(!response.ok)throw new Error(data.error||'Password change failed.');
+        passwordForm.reset();passwordFeedback.textContent=data.message;
+        if(data.signOut){document.getElementById('account-copy-status').textContent='Password updated. Please sign in again.';location.replace('/');}
+      }catch(error){passwordFeedback.textContent=error.message;}finally{submit.disabled=false;}
+    };
+    document.getElementById('send-password-reset').onclick=async()=>{
+      const feedback=document.getElementById('account-copy-status');
+      feedback.textContent='Requesting reset email…';
+      try{const response=await fetch('/api/auth/forgot-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:user.email})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Reset request failed.');feedback.textContent=data.message||'Check your inbox.';await recordSettingsActivity('password_reset_request');}catch(error){feedback.textContent=error.message;}
+    };
+    const infoDialog=document.getElementById('system-info-dialog');
+    const infoTitle=document.getElementById('info-dialog-title');
+    const infoBody=document.getElementById('info-dialog-body');
+    infoDialog.classList.add('farm-guide'); const logo=document.createElement('img');logo.src='/images/enriquez-automated-feeder-logo.png';logo.alt='Enriquez Automated Feeder';logo.className='guide-logo';infoTitle.before(logo);
+    const infoContents={
+      'about-system':['About the system',`<h3>Enriquez Automated Feeder</h3><p>The website supports scheduled dry-feed dispensing for three hog feeding positions at Enriquez Piggery Farm. The ESP32 controller reports measurements and operating results through Firebase. Automated feeding reduces routine entry into hog pens but does not diagnose or prevent ASF by itself.</p><h3>System features</h3><p>Dashboard summarizes feeding activity and connectivity. Feeding Schedule manages feeding times and target weights. Feeding Records provides measured results and printable reports. Anomaly Detection presents rule-based events, while Alerts & Notifications provides operational notices and farm announcements.</p><h3>Account administration</h3><p>Device & Administration is reserved for Admin accounts. It combines controller diagnostics, remote configuration, maintenance requests and user management. Farm Owner can review records and anomalies; Farm Worker can use the dashboard, schedules, alerts and personal settings.</p>`],
+      'help-system':['Help & user guide',`<h3>Getting started</h3><p>Sign in with your registered email and password. New accounts begin as Farm Worker; an Admin can assign a different role after verifying identity.</p><h3>Feeding operations</h3><p>Open Feeding Schedule, choose the hog position, time and target quantity, then save. Check existing schedules to avoid overlaps. Live progress reflects controller reports. Review Feeding Records and use the PDF export to retain a copy of dispensing history.</p><h3>Monitoring and alerts</h3><p>Check Dashboard for connectivity. Review Anomaly Detection if your role permits it. Alerts & Notifications shows stored events; authorized users can send announcements, including Unknown when a category is uncertain. Android delivery depends on connectivity and notification permissions.</p><h3>Personal settings</h3><p>Save your preferred time format, records per page and PDF layout in Settings. These preferences apply in the current browser. Use the account actions to change your password or request a reset email.</p><h3>Administration</h3><p>Admin users can inspect controller details, manage roles and remove accounts. Remote maintenance requires compatible firmware. Verify power, Wi-Fi and feeding status before retrying a failed operation.</p>`],
+      'privacy-system':['Data & safety information',`<h3>Account protection</h3><p>Firebase Authentication verifies sign-in credentials. Role checks restrict sensitive actions. Use a unique password and sign out on shared devices. Never share passwords or reset links.</p><h3>Farm records</h3><p>Schedules, dispensing measurements, alerts and activity history support operational review. Keep exported reports within authorized farm personnel. Account removal deletes sign-in access and account-specific registrations and schedules; historical feeding and activity records are retained.</p><h3>Safe operation</h3><p>Dispensed weight is not proof of consumption. Rule-based alerts identify defined operating conditions, not animal disease. Check the feeder safely and isolate power before maintenance. A reachable website does not guarantee the controller is online.</p><h3>Preferences and connectivity</h3><p>Display and report preferences are stored in this browser. Real-time monitoring and Android notifications require connectivity. Remote configuration is not confirmed until supported firmware acknowledges it.</p>`]
+    };
+    Object.entries(infoContents).forEach(([id,[title,content]])=>{
+      document.getElementById(id).onclick=()=>{infoTitle.textContent=title;infoBody.innerHTML=content;infoDialog.showModal();};
+    });
+    document.getElementById('info-dialog-close').onclick=()=>infoDialog.close();
+    document.getElementById('info-dialog-done').onclick=()=>infoDialog.close();
+    infoDialog.addEventListener('click',event=>{if(event.target===infoDialog)infoDialog.close();});
+
+  }
+  function exportPdfReport(title, records) {
+    if(!records?.length){message('There are no feeding records to export.','warn');return;}
+    const popup=window.open('','_blank');
+    if(!popup){message('Allow pop-ups to open the printable PDF report.','warn');return;}
+    const detailed=localStorage.getItem('enriquez-pref-report')!=='compact';
+    const hour12=localStorage.getItem('enriquez-pref-time')!=='24';
+    const reportDate=v=>{
+      if(!v)return '—';
+      const date=new Date(typeof v==='number'&&v<1e11?v*1000:v);
+      if(!Number.isFinite(date.getTime()))return escapeHtml(String(v));
+      return escapeHtml(date.toLocaleString('en-PH',{timeZone:'Asia/Manila',year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12}));
+    };
+    const clean=v=>escapeHtml(String(v??'—'));
+    const rows=records.map((r,i)=>{
+      const date=reportDate(val(r,['timestamp','createdAt','date','time']));
+      const hog=clean(val(r,['tray','trayId','feeder','destination'])||'Feeder');
+      const actual=kg(val(r,['dispensedWeightKg','dispensedKg','amountKg','weightKg','amount','weight']));
+      const target=kg(val(r,['targetWeightKg','targetKg','targetAmountKg']));
+      const status=clean(val(r,['status','result'])||'Recorded');
+      return `<tr><td class="index">${i+1}</td><td>${date}</td><td><strong>${hog}</strong></td><td>${actual}</td><td>${target}</td>${detailed?`<td>${status}</td>`:''}</tr>`;
+    }).join('');
+    const generated=reportDate(Date.now());
+    const cols=detailed?6:5;
+    popup.document.open();
+    popup.document.write(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} - Enriquez Piggery Farm</title><style>
+      @page{size:A4 portrait;margin:14mm 12mm 17mm}
+      *{box-sizing:border-box}body{margin:0;background:#edf3f6;color:#152d3b;font:12px Arial,Helvetica,sans-serif}
+      .sheet{max-width:850px;margin:22px auto;padding:32px;background:#fff;box-shadow:0 12px 45px #132e4020}
+      .brand{display:flex;align-items:center;gap:13px;padding-bottom:16px;border-bottom:3px solid #0e9879}
+      .brand img{width:58px;height:58px;object-fit:contain;border:1px solid #d5e7e0;border-radius:13px;padding:5px}
+      .brand h1{margin:0;color:#0d664f;font-size:18px;letter-spacing:.25px}.brand p{margin:5px 0 0;color:#526c79;font-size:10px}
+      .heading{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;margin:20px 0 16px}
+      .heading h2{margin:0;font-size:22px;color:#142f40}.eyebrow{font-size:9px;font-weight:800;letter-spacing:1.5px;color:#0a8c72;text-transform:uppercase;margin-bottom:5px}
+      .stamp{color:#56707b;font-size:10px;text-align:right;line-height:1.6}
+      .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-bottom:20px}
+      .metric{background:#edf7f4;border:1px solid #d3e9e1;border-radius:9px;padding:11px 13px}
+      .metric span{display:block;color:#55716d;font-size:9px;font-weight:bold}.metric strong{display:block;color:#0d584a;font-size:17px;margin-top:5px}
+      .table-title{font-weight:800;font-size:13px;margin:0 0 10px}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:10px}
+      thead{display:table-header-group}th{background:#153f49;color:#fff;text-align:left;font-size:9px;letter-spacing:.2px}
+      th,td{padding:9px 6px;vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid #dce7e6}
+      tbody tr:nth-child(even){background:#f3f8f7}tbody tr{break-inside:avoid;page-break-inside:avoid}
+      .index{color:#668087;font-weight:700;width:6%}th:first-child{width:6%}th:nth-child(2){width:28%}
+      .note{margin-top:20px;padding:12px 14px;border-left:3px solid #0e9879;background:#edf7f4;color:#345960;font-size:10px;line-height:1.5}
+      .foot{margin-top:20px;padding-top:12px;border-top:1px solid #d9e5e2;color:#58747b;font-size:9px;text-align:center}
+      .toolbar{max-width:850px;margin:18px auto;display:flex;justify-content:flex-end;gap:10px}
+      button{background:#08785f;border:0;color:white;border-radius:9px;padding:12px 20px;font-weight:800;cursor:pointer}
+      @media print{body{background:#fff}.sheet{max-width:none;margin:0;padding:0;box-shadow:none}.toolbar{display:none}.brand,.heading,.metrics,.note,.foot{-webkit-print-color-adjust:exact;print-color-adjust:exact}th,tbody tr{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+      @media(max-width:600px){.sheet{margin:0;padding:14px}.heading{align-items:flex-start}.metrics{gap:5px}.metric{padding:8px}.metric strong{font-size:14px}th,td{padding:7px 4px;font-size:9px}}
+      </style></head><body><div class="toolbar"><button onclick="window.print()">Print / Save as PDF</button></div><main class="sheet"><header class="brand"><img src="${location.origin}/images/enriquez-automated-feeder-logo.png" alt="Enriquez Farm logo"><div><h1>ENRIQUEZ PIGGERY FARM</h1><p>IoT-Based Automated Feeding &amp; Real-Time Monitoring System</p></div></header><section class="heading"><div><div class="eyebrow">Farm operations · Official records</div><h2>${escapeHtml(title)}</h2></div><div class="stamp">Generated<br><strong>${generated}</strong></div></section><section class="metrics"><div class="metric"><span>TOTAL RECORDS</span><strong>${records.length}</strong></div><div class="metric"><span>REPORT LAYOUT</span><strong>${detailed?'Detailed':'Compact'}</strong></div><div class="metric"><span>FEED MEASUREMENT</span><strong>kg</strong></div></section><h3 class="table-title">Dispensing history</h3><table><thead><tr><th>#</th><th>Date &amp; time</th><th>Hog / tray</th><th>Dispensed</th><th>Target</th>${detailed?'<th>Status</th>':''}</tr></thead><tbody>${rows}</tbody></table><p class="note"><strong>Measurement note:</strong> Recorded feed-dispensing amounts do not confirm individual hog consumption. Missing measurements are shown as —. All ${records.length} retrieved records are included in this report.</p><footer class="foot">© 2026 Enriquez Piggery Farm · IoT-Based Automated Feeding &amp; Monitoring</footer></main></body></html>`);
+    popup.document.close();
+  }
+  function exportCsv(filename,rows) { if(!rows?.length){message('There are no records to export.','warn');return;} const keys=[...new Set(rows.flatMap(r=>Object.keys(r||{})))]; const csv=[keys.join(','),...rows.map(r=>keys.map(k=>{let v=r[k];if(v&&typeof v==='object')v=JSON.stringify(v);return `"${String(v??'').replace(/"/g,'""')}"`;}).join(','))].join('\r\n');const blob=new Blob([csv],{type:'text/csv;charset=utf-8;'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=filename;a.click();URL.revokeObjectURL(url); }
+  async function logout(){try { await fetch('/api/auth/logout', {method:'POST', credentials:'same-origin'}); } finally { location.replace('/'); }}
+  document.getElementById('logout').onclick=logout;
+  // Sidebar navigation swaps the view in-place to avoid a full-page flash/reload.
+  const routeToPage = {'dashboard.html':'dashboard','feeding-anomaly-status.html':'anomaly','feeding-schedule.html':'schedules','feed-consumption.html':'records','hog-status.html':'device-settings','reports.html':'records','mobile-app.html':'alerts','device-settings.html':'device-settings','settings.html':'settings'};
+  function navigateTo(file, push=true) {
+    const nextPage = routeToPage[file];
+    if (!nextPage || !pages[nextPage]) return;
+    setMobileNav(false, false);
+    if (!mayAccess(nextPage)) { showAdminOnlyDialog(false, nextPage); return; }
+    if (nextPage === page && push) return;
+    routeVersion++;
+    selectedActivityIds.clear();
+    page = nextPage;
+    body.innerHTML = `<section class="panel route-loading" role="status">Loading ${escapeHtml(pages[nextPage][0])}…</section>`;
+    window.scrollTo(0,0);
+    document.getElementById("refresh-btn").disabled=false;
+    document.getElementById("refresh-btn").textContent="↻ Refresh";
+    root.dataset.page = nextPage;
+    if (push) history.pushState({page}, '', `/${file}`);
+    syncBrowserTabTitle();
+    document.querySelector('.breadcrumbs').innerHTML = `Enriquez Farm <span>/</span> ${escapeHtml(pages[page][0])}`;
+    document.querySelector('.page-heading .eyebrow').textContent = pages[page][2];
+    document.querySelector('.page-heading h1').textContent = pages[page][0];
+    document.querySelector('.page-heading p').textContent = pages[page][1];
+    document.querySelectorAll('#sidebar .nav-link[href]').forEach(a => a.classList.toggle('active', a.getAttribute('href') === `/${file}`));
+    loadPage();
+  }
+  document.querySelectorAll('#sidebar .nav-link[href]').forEach(link => link.addEventListener('click', event => {
+    const file = link.getAttribute('href')?.replace(/^\//, '');
+    if (!routeToPage[file]) return;
+    event.preventDefault();
+    navigateTo(file);
+  }));
+  window.addEventListener('popstate', () => navigateTo(currentFile(), false));
+  document.getElementById('refresh-btn').onclick=()=>loadPage(true);
+  const sidebar=document.getElementById('sidebar');
+  const menuButton=document.getElementById('menu-button');
+  const drawerClose=document.getElementById('mobile-drawer-close');
+  const mobileViewport=window.matchMedia('(max-width:820px)');
+  function setMobileNav(open, restoreFocus=true) {
+    open=Boolean(open && mobileViewport.matches);
+    const wasOpen=sidebar.classList.contains('open');
+    sidebar.classList.toggle('open',open);
+    document.body.classList.toggle('mobile-nav-open',open);
+    menuButton.setAttribute('aria-expanded',String(open));
+    menuButton.setAttribute('aria-label',open?'Close navigation':'Open navigation');
+    sidebar.inert=mobileViewport.matches && !open;
+    document.querySelector('.main-area').inert=open;
+    if(open) drawerClose.focus();
+    else if(wasOpen && restoreFocus && mobileViewport.matches) menuButton.focus();
+  }
+  menuButton.onclick=()=>setMobileNav(true);
+  drawerClose.onclick=()=>setMobileNav(false);
+  document.getElementById('scrim').onclick=()=>setMobileNav(false);
+  document.addEventListener('keydown',event=>{
+    if(event.key==='Escape' && sidebar.classList.contains('open')) {event.preventDefault();setMobileNav(false);}
+  });
+  mobileViewport.addEventListener('change',()=>setMobileNav(false,false));
+  setMobileNav(false,false);
+  async function loadPage(showRefresh=false) { const version=routeVersion; if(loadingVersion===version)return; loadingVersion=version; if (!mayAccess(page)) { loadingVersion=-1; showAdminOnlyDialog(true, page); return; } if(showRefresh)hideMessage(); if(showRefresh){document.getElementById('refresh-btn').disabled=true;document.getElementById('refresh-btn').textContent='Refreshing…';} try { if(page==='dashboard') await renderDashboard(); else if(page==='anomaly') await renderAnomaly(); else if(page==='schedules') await renderSchedules(); else if(page==='records') await renderRecords(); else if(page==='device') await renderDevice(); else if(page==='reports') await renderReports(); else if(page==='alerts') await renderAlerts(); else if(page==='settings') await renderSettings(); else if(page==='device-settings') await renderDeviceSettings(); if(version!==routeVersion)return; document.getElementById('last-updated').textContent=`Updated ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}`; } catch(err) { if(version!==routeVersion)return; if(page==='alerts' && body.querySelector('#notification-form')) { message(err.message,'error'); return; } body.innerHTML=`<section class="panel">${emptyState('Data is not available',escapeHtml(err.message||'Could not load data from the backend.'))}<div class="center"><button class="btn btn-light" id="retry">Try again</button></div></section>`;document.getElementById('retry').onclick=()=>loadPage(true); } finally {if(loadingVersion===version)loadingVersion=-1; if(showRefresh && version===routeVersion){document.getElementById('refresh-btn').disabled=false;document.getElementById('refresh-btn').textContent='↻ Refresh';}} }
+  loadPage();
+  setInterval(()=>{if(page==='anomaly')loadPage();},10000);
+  // Refresh dashboard/device/record views periodically without showing fake placeholder data.
+  setInterval(()=>{ if(['dashboard','device','records','alerts'].includes(page) && !document.hidden && !(page==='dashboard' && (selectedActivityIds.size || document.querySelector('.permission-overlay')))) loadPage(); },30000);
+})();
