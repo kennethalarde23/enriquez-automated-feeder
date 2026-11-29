@@ -553,7 +553,7 @@ app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
     if(process.env.ENABLE_RTC_OFFLINE==='true') {
-      const active=Object.values((await db.ref(paths.commands).get()).val()||{}).some(c=>c?.rtcAdvance && c.status==='claimed');
+      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed');
       if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
     }
     const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
@@ -577,7 +577,7 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
 app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
     if(process.env.ENABLE_RTC_OFFLINE==='true') {
-      const active=Object.values((await db.ref(paths.commands).get()).val()||{}).some(c=>c?.rtcAdvance && c.status==='claimed');
+      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed');
       if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
     }
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
@@ -598,7 +598,7 @@ app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, r
 app.delete('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
     if(process.env.ENABLE_RTC_OFFLINE==='true') {
-      const active=Object.values((await db.ref(paths.commands).get()).val()||{}).some(c=>c?.rtcAdvance && c.status==='claimed');
+      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed');
       if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
     }
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
@@ -755,6 +755,37 @@ function cooldownRemaining(commands, now = Date.now()) {
   return finished.length ? Math.max(0, FEEDING_COOLDOWN_MS - (now - Math.max(...finished))) : 0;
 }
 
+// RTC execution may finish offline. Allow five minutes beyond the existing
+// execution window (or last progress), then release only the server reservation.
+// Never requeue the same occurrence; its stable command ID remains in Firebase.
+const RTC_RESULT_GRACE_MS = 5 * 60 * 1000;
+function rtcClaimTimedOut(c, now) {
+  if (c?.type !== 'feeding_assignment' || c.status !== 'claimed' || c.rtcAdvance !== true) return false;
+  const due = Number(c.dueEpoch) * 1000;
+  const expiry = Date.parse(c.expiresAt || '');
+  if (!Number.isFinite(due) || due <= 0 || !Number.isFinite(expiry)) return false;
+  const progress = Date.parse(c.lastProgressAt || '');
+  return now >= Math.max(due + 60000, expiry, Number.isFinite(progress) ? progress : 0) + RTC_RESULT_GRACE_MS;
+}
+async function recoverStaleRtcClaims() {
+  const ref = db.ref(paths.commands);
+  const all = (await ref.get()).val() || {};
+  const now = Date.now();
+  for (const [id, c] of Object.entries(all)) {
+    if (!rtcClaimTimedOut(c, now)) continue;
+    const tx = await ref.child(id).transaction(current => {
+      if (current === null) return null;
+      if (!rtcClaimTimedOut(current, now)) return undefined;
+      return {...current, status:'failed', finishedAt:new Date(now).toISOString(),
+        recoveryReason:'rtc_result_timeout', deviceNote:'RTC result not received; actual feed unverified; no automatic replay'};
+    }, undefined, false);
+    if (tx.committed && tx.snapshot.val()?.recoveryReason === 'rtc_result_timeout') {
+      console.warn('[RTC] Released stale reservation:', id);
+    }
+  }
+  return (await ref.get()).val() || {};
+}
+
 let scheduleDispatchBusy = false;
 let lastScheduleClock = '';
 async function expirePendingFeedings() {
@@ -783,6 +814,7 @@ async function dispatchScheduledFeedings() {
   try {
     // Run cleanup even when there are no schedules due.
     await expirePendingFeedings();
+    await recoverStaleRtcClaims();
     if (!AUTO_SCHEDULE_ENABLED || process.env.ENABLE_RTC_OFFLINE === 'true') return;
     const clock = scheduleClock();
     const clockKey = `${clock.isoDate} ${clock.time}`;
@@ -883,9 +915,10 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
   rtcDeliveryBusy=true;
   try {
     const now=Date.now(), epoch=Math.floor(now/1000);
-    const commands=(await db.ref(paths.commands).get()).val()||{};
+    const commands=await recoverStaleRtcClaims();
     const reserved=Object.entries(commands).find(([,c])=>c?.status==='claimed' && c.rtcAdvance===true);
     if(reserved) return res.json({serverEpoch:epoch,command:{id:reserved[0],...reserved[1]}});
+    if(cooldownRemaining(commands,now)) return res.json({serverEpoch:epoch,command:null});
     if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed'||(c.status==='pending'&&Date.parse(c.expiresAt)>now)))) return res.json({serverEpoch:epoch,command:null});
     const schedules=(await db.ref(paths.schedules).get()).val()||{};
     const groups=new Map();
@@ -899,7 +932,7 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
           if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(m.time||'')) continue;
           // Keep the selected schedule and command ID unchanged; execute five minutes later.
           const due=Date.parse(`${clock.isoDate}T${m.time}:00+08:00`)+5*60*1000;
-          if(due+60000<=now || due>now+7*86400000) continue;
+          if(due+60000<=now || due>now+5*60000) continue;
           const key=`sch_group_${clock.date}_${m.time.replace(':','')}`;
           if(commands[key]) continue;
           if(!groups.has(due)) groups.set(due,{key,items:[]});
@@ -916,7 +949,11 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
       assignments[pen-1]={hog:pen,enabled:true,targetGrams:grams};
     }
     const command={type:'feeding_assignment',source:'schedule',rtcAdvance:true,status:'claimed',claimedBy:deviceId,claimedAt:new Date().toISOString(),createdAt:new Date().toISOString(),dueEpoch:Math.floor(due/1000),expiresAt:new Date(due+60000).toISOString(),scheduleIds:items.map(([id])=>id),assignments};
-    const tx=await db.ref(`${paths.commands}/${key}`).transaction(old=>old===null?command:undefined,undefined,false);
+    const tx=await db.ref(paths.commands).transaction(old=>{
+      const existing=old||{};
+      if(existing[key] || cooldownRemaining(existing) || Object.values(existing).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed'||(c.status==='pending'&&(c.claim||Date.parse(c.expiresAt)>Date.now()))))) return undefined;
+      return {...existing,[key]:command};
+    },undefined,false);
     if(!tx.committed) return res.status(503).json({error:'Retry reservation'});
     return res.json({serverEpoch:epoch,command:{id:key,...command}});
   } catch(e){return res.status(500).json({error:e.message});} finally {rtcDeliveryBusy=false;}
@@ -1094,8 +1131,8 @@ app.post('/api/device/feeding-progress', requireFirebase, async (req,res)=>{
 });
 app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
   try {
-    const [commands, states] = await Promise.all([db.ref(paths.commands).get(),db.ref('feedingStatus').get()]);
-    const history=Object.entries(commands.val()||{}).filter(([,c])=>c?.type==='feeding_assignment')
+    const [commands, states] = await Promise.all([recoverStaleRtcClaims(),db.ref('feedingStatus').get()]);
+    const history=Object.entries(commands).filter(([,c])=>c?.type==='feeding_assignment')
       .map(([id,c])=>({id,source:c.source||'manual',scheduleId:c.scheduleId||null,
         createdAt:c.createdAt,claimedAt:c.claimedAt||null,finishedAt:c.finishedAt||null,
         expiresAt:c.expiresAt||null,status:c.status,deviceNote:c.deviceNote||'',
@@ -1133,11 +1170,18 @@ app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
     const ref=db.ref(`${paths.commands}/${id}`);
     const current=(await ref.get()).val();
     if(!current || current.type!=='feeding_assignment')return res.status(404).json({error:'Unknown command'});
-    if(current.status==='completed'||current.status==='failed')return res.json({ok:true});
-    if(current.status!=='claimed')return res.status(409).json({error:'Command not claimed'});
+    if(current.status==='completed'||(current.status==='failed'&&current.recoveryReason!=='rtc_result_timeout'))return res.json({ok:true});
+    if(current.status!=='claimed'&&current.recoveryReason!=='rtc_result_timeout')return res.status(409).json({error:'Command not claimed'});
     const result=String(req.body?.result||'failed');
     if(!['completed','failed'].includes(result))return res.status(400).json({error:'Invalid result'});
-    await ref.update({status:result,finishedAt:new Date().toISOString(),deviceNote:String(req.body?.note||'').slice(0,120)});
+    const tx=await ref.transaction(c=>{
+      if(c===null)return null;
+      if(c.type!=='feeding_assignment'||!(c.status==='claimed'||(c.status==='failed'&&c.recoveryReason==='rtc_result_timeout')))return undefined;
+      const next={...c,status:result,finishedAt:new Date().toISOString(),deviceNote:String(req.body?.note||'').slice(0,120)};
+      if(c.recoveryReason==='rtc_result_timeout'){next.lateResultAt=next.finishedAt;delete next.recoveryReason;}
+      return next;
+    },undefined,false);
+    if(!tx.committed||!tx.snapshot.val())return res.status(409).json({error:'Command already resolved'});
     if(current.rtcAdvance) for(const sid of current.scheduleIds||[]) {
       const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
       if(x?.mode==='once') await sr.update({archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id});
