@@ -763,7 +763,7 @@ const rows = (d.hogs || []).map(h => {
     const overlay = document.createElement('div');
     overlay.id = 'schedule-delete-dialog';
     overlay.className = 'permission-overlay schedule-delete-overlay';
-    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">Delete feeding schedule?</h2><p id="schedule-delete-description">Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete schedule</button></div></section>`;
+    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">Delete feeding schedule?</h2><p id="schedule-delete-description">Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone. Any feeding command already reserved or stored on the ESP32 may still execute once; deletion does not cancel it.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete schedule</button></div></section>`;
     document.body.appendChild(overlay);
     const close = () => overlay.remove();
     overlay.querySelector('#cancel-schedule-delete').onclick = close;
@@ -799,7 +799,7 @@ const rows = (d.hogs || []).map(h => {
         progressNumber.textContent = '100%';
         progressCircle.style.strokeDashoffset = '0';
         await renderSchedules();
-        showScheduleDeleteResult(overlay, true, 'Schedule deleted successfully', 'The schedule was removed from Firebase. The action has been recorded in the Dashboard shared activity feed.');
+        showScheduleDeleteResult(overlay, true, 'Schedule deleted successfully', 'The schedule was removed from Firebase. Any previously reserved feeding command may still execute once. The action has been recorded in shared activity.');
       } catch (err) {
         cancelAnimationFrame(animationFrame);
         showScheduleDeleteResult(overlay, false, 'Could not delete schedule', err.message || 'Please try again.');
@@ -815,7 +815,7 @@ const rows = (d.hogs || []).map(h => {
     overlay.id='schedule-delete-dialog';
     overlay.className='permission-overlay schedule-delete-overlay';
     const all=ids.length===totalCount;
-    overlay.innerHTML=`<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">${all?'Delete all schedules?':'Delete selected schedules?'}</h2><p>This will permanently delete <strong>${ids.length}</strong> ${ids.length===1?'schedule':'schedules'} from Firebase. This cannot be undone. Existing feeding history is not deleted.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete ${ids.length}</button></div></section>`;
+    overlay.innerHTML=`<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">${all?'Delete all schedules?':'Delete selected schedules?'}</h2><p>This will permanently delete <strong>${ids.length}</strong> ${ids.length===1?'schedule':'schedules'} from Firebase. This cannot be undone. Existing feeding history is not deleted. Any feeding command already reserved or stored on the ESP32 may still execute once; deletion does not cancel it.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete ${ids.length}</button></div></section>`;
     document.body.appendChild(overlay);
     let busy=false;
     const close=()=>{if(!busy)overlay.remove();};

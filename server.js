@@ -598,14 +598,14 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
 });
 app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
-    if(process.env.ENABLE_RTC_OFFLINE==='true') {
-      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed');
-      if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
-    }
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
     const snap = await ref.get();
     if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
     if (snap.val().createdBy !== req.user.uid) return res.status(403).json({ error: 'You can only manage schedules created by your account.' });
+    if(process.env.ENABLE_RTC_OFFLINE==='true') {
+      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed' && (!Array.isArray(c.scheduleIds) || c.scheduleIds.includes(req.params.id)));
+      if(active) return res.status(409).json({error:'This schedule is already reserved on the controller. Its stored occurrence cannot be edited until resolved.'});
+    }
     const allowed = {};
     if (typeof req.body.enabled === 'boolean') allowed.enabled = req.body.enabled;
     if (req.body.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.time)) allowed.time = req.body.time;
@@ -619,15 +619,12 @@ app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, r
 });
 app.delete('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
-    if(process.env.ENABLE_RTC_OFFLINE==='true') {
-      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed');
-      if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
-    }
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
     const snap = await ref.get();
     if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
     if (snap.val().createdBy !== req.user.uid) return res.status(403).json({ error: 'You can only manage schedules created by your account.' });
     const previous = snap.val();
+    // Delete the plan only. Never revoke a command that may already be stored offline.
     await ref.remove();
     await writeActivity(req, 'Deleted schedule', `Hog Pen ${previous.pen || '—'}`, { scheduleId: req.params.id, time: previous.time || '', amountKg: previous.amountKg ?? null });
     res.json({ ok: true });
@@ -1206,7 +1203,7 @@ app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
     if(!tx.committed||!tx.snapshot.val())return res.status(409).json({error:'Command already resolved'});
     if(current.rtcAdvance) for(const sid of current.scheduleIds||[]) {
       const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
-      if(x?.mode==='once') await sr.update({archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id});
+      if(x?.mode==='once') await sr.transaction(value => value?.mode==='once' ? {...value,archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id} : undefined,undefined,false);
     }
     res.json({ok:true});
   }catch(e){res.status(500).json({error:e.message});}
