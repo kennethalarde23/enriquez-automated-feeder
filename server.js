@@ -552,10 +552,7 @@ app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
 // Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
-    if(process.env.ENABLE_RTC_OFFLINE==='true') {
-      const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed');
-      if(active) return res.status(409).json({error:'An offline schedule is reserved. Schedule changes are locked until its result is received.'});
-    }
+    // Saving a future plan does not dispatch or modify an already reserved command.
     const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
     if (!['once','weekly'].includes(mode)) return res.status(400).json({error:'Choose one-time or weekly schedule.'});
     if (mode==='once' && (!/^\d{4}-\d{2}-\d{2}$/.test(String(date||'')) || !Number.isFinite(Date.parse(date+'T00:00:00Z')))) return res.status(400).json({error:'Select a valid one-time date.'});
@@ -569,7 +566,32 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
     const actorName = req.user.name || req.user.displayName || (req.user.email ? req.user.email.split('@')[0] : 'User');
     const ref = db.ref(paths.schedules).push();
     const schedule = { mode, date:mode==='once'?date:null, meal:meals?'grouped':meal, meals:meals||null, archived:false, time:meals?null:time, pen: ['1','2','3'].includes(String(pen)) ? String(pen) : '1', amountKg: amount, enabled: Boolean(enabled), days: Array.isArray(days) ? days : [], createdAt: new Date().toISOString(), createdBy: req.user.uid, createdByName: actorName, createdByEmail: req.user.email || '', createdByRole: req.userRole };
-    await ref.set(schedule);
+    // A reserved occurrence is immutable. Do not silently save a plan for that same occurrence.
+    const timesOf = x => Array.isArray(x.meals) && x.meals.length ? x.meals.map(m=>m.time) : [x.time];
+    const dayOf = date => ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][new Date(date+'T00:00:00Z').getUTCDay()];
+    const overlaps = (a,b) => {
+      if (a.mode==='once' && b.mode==='once') return a.date===b.date;
+      if (a.mode==='once') return scheduleDaysMatch(b.days,dayOf(a.date));
+      if (b.mode==='once') return scheduleDaysMatch(a.days,dayOf(b.date));
+      return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].some(d=>scheduleDaysMatch(a.days,d)&&scheduleDaysMatch(b.days,d));
+    };
+    if (schedule.enabled && process.env.ENABLE_RTC_OFFLINE==='true') {
+      const commands = await recoverStaleRtcClaims();
+      for (const [id,c] of Object.entries(commands)) {
+        if (!c?.rtcAdvance || c.status!=='claimed') continue;
+        const match = /^sch_group_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})$/.exec(id);
+        if (!match) continue;
+        const date = `${match[1]}-${match[2]}-${match[3]}`, time = `${match[4]}:${match[5]}`;
+        if (timesOf(schedule).includes(time) && (schedule.mode==='once' ? schedule.date===date : scheduleDaysMatch(schedule.days,dayOf(date))))
+          return res.status(409).json({error:'That feeding time is already reserved on the controller. Choose a different time.'});
+      }
+    }
+    const saved = await db.ref(paths.schedules).transaction(old=>{
+      const existing=old||{};
+      if(schedule.enabled && Object.values(existing).some(x=>x && x.enabled===true && !x.archived && String(x.pen)===schedule.pen && overlaps(x,schedule) && timesOf(x).some(t=>timesOf(schedule).includes(t)))) return undefined;
+      return {...existing,[ref.key]:schedule};
+    },undefined,false);
+    if(!saved.committed) return res.status(409).json({error:'A schedule already exists for this hog at the same feeding time. Choose a different time.'});
     await writeActivity(req, 'Created schedule', `Hog Pen ${schedule.pen}`, { scheduleId: ref.key, time:meals?meals.map(m=>m.time).join(', '):time, amountKg: amount, days: schedule.days });
     res.status(201).json({ id: ref.key, ...schedule });
   } catch (err) { res.status(500).json({ error: 'Could not save the schedule.', detail: err.message }); }
