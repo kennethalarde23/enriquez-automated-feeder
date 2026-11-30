@@ -163,7 +163,7 @@
     select.onchange=()=>{checks.forEach(x=>x.c.checked=select.checked);draw();};
     async function remove(every){if(historyCleanupBusy)return;const items=checks.filter(x=>x.c.checked).map(({r})=>({id:String(r.storageKey),source:kind==='alerts'||kind==='anomalies'?r.source:kind}));if(!every&&!items.length)return;
       historyCleanupBusy=true;historyRevision++;draw();try{if(!await confirmHistoryDeletion(every,items.length,label))return;
-      const result=await api('/api/admin/history-cleanup',{method:'POST',body:JSON.stringify({kind,all:every,items,confirm:'DELETE'})});checks.forEach(x=>x.c.checked=false);message(result.deleted+' records '+(kind==='executions'?'removed from history.':'deleted.'),'success');if(kind==='executions'){historyRevision++;}else await loadPage();}catch(err){message(err.message,'error');}finally{historyCleanupBusy=false;draw();if(kind==='executions')refreshFeedingProgress();}}
+      const result=await api('/api/admin/history-cleanup',{method:'POST',body:JSON.stringify({kind,all:every,items,confirm:'DELETE'})});checks.forEach(x=>x.c.checked=false);message(result.deleted===0&&kind==='executions'?'No eligible execution records were removed. Active or unverified commands remain protected.':result.deleted+' records '+(kind==='executions'?'removed from history.':'deleted.'),result.deleted===0&&kind==='executions'?'error':'success');if(kind==='executions'){historyRevision++;}else await loadPage();}catch(err){message(err.message,'error');}finally{historyCleanupBusy=false;draw();if(kind==='executions')refreshFeedingProgress();}}
     selected.onclick=()=>remove(false);all.onclick=()=>remove(true);bar.append(caption,selected,all);container.prepend(bar);draw();
   }
   async function renderAnomaly() {

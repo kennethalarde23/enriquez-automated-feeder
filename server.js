@@ -524,7 +524,10 @@ app.post('/api/admin/history-cleanup', ...protectedApi, adminOnly, async (req,re
       let count=0;
       const tx=await root.transaction(current=>{
         count=0;
-        if(!current)return undefined;
+        // RTDB can initially supply null on a cold serverless instance.
+        // Return null to let the server compare and retry with its current data.
+        if(current===null)return null;
+        if(typeof current!=='object')return undefined;
         for(const id of Object.keys(current)) {
           if(!selected.has(id)||!canHideExecution(current[id]))continue;
           current[id]={...current[id],historyHidden:true};count++;
