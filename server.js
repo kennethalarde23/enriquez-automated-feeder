@@ -429,11 +429,16 @@ function authMessage(code) {
   const messages = { EMAIL_NOT_FOUND: 'No account was found for that email.', INVALID_PASSWORD: 'The password is incorrect.', INVALID_LOGIN_CREDENTIALS: 'The email or password is incorrect.', EMAIL_EXISTS: 'An account already exists for that email.', WEAK_PASSWORD: 'Choose a stronger password with at least 6 characters.', INVALID_EMAIL: 'Enter a valid email address.', TOO_MANY_ATTEMPTS_TRY_LATER: 'Too many attempts. Please try again later.' };
   return messages[code] || 'Authentication failed. Check your details and Firebase Authentication settings.';
 }
-// Stock percentage uses the existing calibrated capacity denominator.
+// Main container capacity is 60 kg; percentage ranges from 0 to 100.
+const FEED_CAPACITY_KG = 60;
+function percentFromWeight(weightKg) {
+  return Number(Math.min(100, weightKg / FEED_CAPACITY_KG * 100).toFixed(1));
+}
 function stockBand(p) { return p <= 10 ? 'CRITICAL' : p <= 20 ? 'LOW' : 'NORMAL'; }
 function stockPercentOf(stock) {
-  const p=pick(stock,['percentage','percent','levelPercent','level_percentage']);
-  return p===null || !Number.isFinite(Number(p)) || Number(p)<0 ? null : Math.min(60,Number(p));
+  const weight = stock?.weightKg;
+  if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0 || weight > FEED_CAPACITY_KG * 1.2) return null;
+  return percentFromWeight(weight);
 }
 async function stockBlockReason() {
   const stock=await read('stock'), p=stockPercentOf(stock);
@@ -451,13 +456,12 @@ app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
     }
     // Reject missing, null, string and non-finite sensor values.
     const weightKg = body.weightKg;
-    const capacityKg = body.capacityKg;
+    const capacityKg = FEED_CAPACITY_KG;
     if (typeof weightKg !== 'number' || !Number.isFinite(weightKg) ||
-        typeof capacityKg !== 'number' || !Number.isFinite(capacityKg) ||
-        capacityKg <= 0 || capacityKg > 1000 || weightKg < 0 || weightKg > capacityKg * 1.2) {
+        weightKg < 0 || weightKg > capacityKg * 1.2) {
       return res.status(400).json({ error: 'Invalid calibrated stock weight or capacity.' });
     }
-    const percentage = Number(Math.min(60, (weightKg / capacityKg) * 100).toFixed(1));
+    const percentage = percentFromWeight(weightKg);
     const band=stockBand(percentage), timestamp=new Date().toISOString();
     const notificationKey=db.ref(paths.notifications).push().key;
     const stock = {deviceId,weightKg:Number(weightKg.toFixed(3)),capacityKg:Number(capacityKg.toFixed(3)),percentage,status:band,source:'ESP32_HX711',updatedAt:timestamp};
