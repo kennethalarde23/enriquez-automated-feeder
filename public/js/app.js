@@ -110,6 +110,43 @@
   }
   // Historical cleanup controls; selection survives pagination and pauses automatic refresh.
   let historyCleanupBusy=false;
+  function confirmHistoryDeletion(every,count,label){
+    return new Promise(resolve=>{
+      const dialog=document.createElement('dialog');
+      dialog.className='history-delete-dialog';
+      dialog.setAttribute('aria-labelledby','history-delete-title');
+      dialog.setAttribute('aria-describedby','history-delete-detail');
+      dialog.innerHTML=`<style>
+        .history-delete-dialog{position:fixed;inset:0;margin:auto;width:min(440px,calc(100vw - 32px));max-height:calc(100dvh - 32px);box-sizing:border-box;padding:26px;border:1px solid #d4e2d9;border-radius:22px;background:#fff;color:#14251e;box-shadow:0 24px 80px #0004;text-align:center;overflow:auto;font:inherit}
+        .history-delete-dialog::backdrop{background:rgba(13,32,27,.65);backdrop-filter:blur(5px)}
+        .history-delete-dialog .hd-logo{width:56px;height:56px;object-fit:contain;border-radius:50%;background:white;margin:0 auto 8px;display:block}
+        .history-delete-dialog .hd-brand{font-size:10px;letter-spacing:1.4px;font-weight:800;color:#176548;margin:0 0 18px}
+        .history-delete-dialog .hd-icon{display:grid;place-items:center;width:46px;height:46px;margin:0 auto 12px;border-radius:14px;background:#fee8e7;color:#b42318}
+        .history-delete-dialog h2{font-size:22px;line-height:1.3;font-weight:800;color:inherit;margin:0 0 10px}
+        .history-delete-dialog p{font-size:14px;line-height:1.6;font-weight:600;color:inherit;margin:0 0 14px}
+        .history-delete-dialog .hd-warning{padding:12px;border-radius:12px;background:#fff1ef;color:#9b2019;font-size:12px;font-weight:700}
+        .history-delete-dialog .hd-actions{display:flex;gap:10px;margin-top:20px}
+        .history-delete-dialog button{flex:1;min-height:44px;border-radius:11px;font:inherit;font-size:13px;font-weight:750;cursor:pointer;padding:10px;border:1px solid #d4e2d9;background:#eff5f1;color:#18392b}
+        .history-delete-dialog button.hd-confirm{background:#b42318;color:white;border-color:#b42318}
+        .history-delete-dialog button:focus-visible{outline:3px solid #489b79;outline-offset:3px}
+        html[data-theme="dark"] .history-delete-dialog{background:#192c25;color:#f3f8f5;border-color:#395448}
+        html[data-theme="dark"] .history-delete-dialog .hd-brand{color:#a4e4c3}
+        html[data-theme="dark"] .history-delete-dialog .hd-warning,html[data-theme="dark"] .history-delete-dialog .hd-icon{background:#482b2c;color:#ffc1bb}
+        html[data-theme="dark"] .history-delete-dialog button:not(.hd-confirm){background:#294238;color:#f3f8f5;border-color:#496459}
+        @media(max-width:380px){.history-delete-dialog{padding:18px}.history-delete-dialog .hd-actions{flex-direction:column}}
+      </style><img class="hd-logo" src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez logo"><div class="hd-brand">ENRIQUEZ AUTOMATED FEEDER</div><div class="hd-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M5 6l1 14h12l1-14M10 10v6M14 10v6"/></svg></div><h2 id="history-delete-title"></h2><p id="history-delete-detail"></p><div class="hd-warning">This action cannot be undone.</div><div class="hd-actions"><button type="button" class="hd-cancel" autofocus>Cancel</button><button type="button" class="hd-confirm"></button></div>`;
+      dialog.querySelector('h2').textContent=every?'Delete all records?':'Delete selected records?';
+      dialog.querySelector('#history-delete-detail').textContent='Permanently delete '+(every?'all stored':count+' selected')+' '+label+' from Firebase?';
+      const cancel=dialog.querySelector('.hd-cancel'),confirm=dialog.querySelector('.hd-confirm');
+      confirm.textContent=every?'Delete all':'Delete selected';
+      let approved=false;
+      cancel.onclick=()=>dialog.close();
+      confirm.onclick=()=>{approved=true;dialog.close();};
+      dialog.addEventListener('close',()=>{dialog.remove();resolve(approved);},{once:true});
+      document.body.append(dialog);
+      try{dialog.showModal();cancel.focus();}catch(error){dialog.remove();resolve(false);}
+    });
+  }
   function mountHistoryCleanup(container, nodes, records, kind, label){
     if(role!=='Admin'||!container)return;
     const bar=document.createElement('div');bar.className='history-cleanup';
@@ -124,7 +161,7 @@
     function draw(){const n=checks.filter(x=>x.c.checked).length;selected.textContent='Delete selected ('+n+')';selected.disabled=!n||historyCleanupBusy;select.checked=!!checks.length&&n===checks.length;select.indeterminate=n>0&&n<checks.length;all.disabled=historyCleanupBusy;}
     select.onchange=()=>{checks.forEach(x=>x.c.checked=select.checked);draw();};
     async function remove(every){if(historyCleanupBusy)return;const items=checks.filter(x=>x.c.checked).map(({r})=>({id:String(r.storageKey),source:kind==='alerts'||kind==='anomalies'?r.source:kind}));if(!every&&!items.length)return;
-      historyCleanupBusy=true;draw();try{if(!window.confirm('Permanently delete '+(every?'ALL stored':items.length+' selected')+' '+label+' from Firebase? This cannot be undone.'))return;
+      historyCleanupBusy=true;draw();try{if(!await confirmHistoryDeletion(every,items.length,label))return;
       const result=await api('/api/admin/history-cleanup',{method:'POST',body:JSON.stringify({kind,all:every,items,confirm:'DELETE'})});checks.forEach(x=>x.c.checked=false);message(result.deleted+' records deleted.','success');await loadPage();}catch(err){message(err.message,'error');}finally{historyCleanupBusy=false;draw();}}
     selected.onclick=()=>remove(false);all.onclick=()=>remove(true);bar.append(caption,selected,all);container.prepend(bar);draw();
   }
