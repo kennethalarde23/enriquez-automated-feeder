@@ -1322,9 +1322,46 @@ app.put('/api/admin/users/:uid/role', ...protectedApi, adminOnly, async (req,res
     res.json({message:'Account role saved successfully.'});
   } catch(e) { console.error('[ROLE]',e.code); res.status(500).json({error:'Could not save account role.'}); }
 });
-// Permanent deletion intentionally blocked until coordinated schedule/command cleanup is reviewed.
-app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, (_req,res) => {
-  res.status(409).json({error:'Account deletion is temporarily disabled pending safe feeding-schedule cleanup.'});
+// Account deletion: never revoke or replay a feeding command stored on the controller.
+app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) => {
+  const uid=req.params.uid;
+  if (!/^[^.#$\[\]/\x00-\x1f\x7f]{1,128}$/.test(uid)) return res.status(400).json({error:'Invalid account.'});
+  if(uid===req.user.uid) return res.status(403).json({error:'Your Admin account is protected.'});
+  try {
+    const auth=admin.auth();
+    const roleRef=db.ref('userRoles').child(uid);
+    const stored=(await roleRef.get()).val();
+    if(['Admin','Farm Owner/Admin'].includes(stored)) return res.status(403).json({error:'Existing Admin accounts are protected.'});
+    const user=await auth.getUser(uid);
+    const schedules=(await read('schedules'))||{};
+    const owned=Object.entries(schedules).filter(([,x])=>x?.createdBy===uid);
+    if(owned.some(([,x])=>!x.archived && x.enabled===true)) return res.status(409).json({error:'Pause or delete this account’s active feeding schedules first, then retry account deletion.'});
+    const commands=(await read('commands'))||{};
+    if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed' || (c.status==='pending' && (c.claim || !Number.isFinite(Date.parse(c.expiresAt)) || Date.parse(c.expiresAt)>Date.now())) || c.recoveryReason==='rtc_result_timeout'))) return res.status(409).json({error:'A feeding command is active or its result is unverified. Confirm the controller is idle and reconcile the command before deleting accounts.'});
+    // Disable access before cleanup; if cleanup fails, leave the account disabled for a safe retry.
+    await auth.updateUser(uid,{disabled:true});
+    await auth.revokeRefreshTokens(uid);
+    const latestRole=(await roleRef.get()).val();
+    if(['Admin','Farm Owner/Admin'].includes(latestRole)) {
+      if(!user.disabled) await auth.updateUser(uid,{disabled:false});
+      return res.status(403).json({error:'Existing Admin accounts are protected.'});
+    }
+    const latest=(await read('schedules'))||{};
+    if(Object.values(latest).some(x=>x?.createdBy===uid && !x.archived && x.enabled===true)) return res.status(409).json({error:'An active schedule was found during cleanup. Account access is disabled; resolve the schedule before retrying.'});
+    // Keep archived plans and historical feeding/audit records. Remove only inactive plans.
+    const updates={};
+    for(const [id,x] of Object.entries(latest)) if(x?.createdBy===uid && !x.archived) updates[`${paths.schedules}/${id}`]=null;
+    updates[`notificationDevices/${uid}`]=null;
+    updates[`userRoles/${uid}`]=null;
+    await db.ref().update(updates);
+    await auth.deleteUser(uid);
+    try { await writeActivity(req,'Deleted account','User management',{uid,email:user.email||''}); } catch(e) { console.error('[AUDIT]',e.code); }
+    return res.json({ok:true,message:'Account deleted successfully.'});
+  } catch(e) {
+    console.error('[DELETE USER]',e.code||e.message);
+    if(e.code==='auth/user-not-found') return res.status(404).json({error:'Account no longer exists. Refresh the account list.'});
+    return res.status(500).json({error:'Could not complete account deletion. Refresh the account list and retry; access may already be disabled.'});
+  }
 });
 app.get('/api/account/email-verification', ...protectedApi, async (req,res) => {
   try { const user=await admin.auth().getUser(req.user.uid); res.set('Cache-Control','no-store'); res.json({verified:user.emailVerified}); }
