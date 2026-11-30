@@ -292,6 +292,14 @@ app.get('/api/device-status', ...protectedApi, ownerOrAdmin, async (_req, res) =
     res.status(500).json({ error: 'Could not read device status.' });
   }
 });
+// Minimal authenticated connectivity endpoint for every portal role.
+app.get('/api/device-connectivity', ...protectedApi, async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const device = liveDeviceStatus((await db.ref(paths.device).get()).val());
+    res.json({ online: device.online, lastSeen: device.lastSeen });
+  } catch (_) { res.status(503).json({ error: 'Connectivity unavailable.' }); }
+});
 // Roles are assigned in Realtime Database at userRoles/{Firebase UID}. The login dropdown is checked against this server-side role.
 app.get('/api/me', ...protectedApi, async (req, res) => {
   try {
