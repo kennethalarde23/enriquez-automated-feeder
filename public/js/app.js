@@ -30,7 +30,7 @@
     device: ['Device Status', 'View feeder connectivity, feed-stock readings, and measured tray data.', 'Monitoring'],
     reports: ['Reports', 'Export feeding records and review system events.', 'Insights'],
     alerts: ['Alerts & Notifications', 'Review automated rule-based events and farm announcements shared with the mobile app.', 'Monitoring'],
-    'device-settings': ['Device & Administration', 'Manage administrator-only device configuration, maintenance and user access.', 'Administration'],
+    'device-settings': ['Device & Administration', 'Review controller diagnostics, shared activity and user access.', 'Administration'],
     settings: ['Settings', 'Manage your account, appearance and report preferences.', 'Account']
   };
   // Keep the Chrome tab title synchronized with the visible SPA page.
@@ -932,33 +932,52 @@ const rows = (d.hogs || []).map(h => {
     ]);
     if (version !== routeVersion) return;
     const status = data.deviceStatus || {};
-    const commands = data.commands || [];
     body.innerHTML = `
       <section class="panel mt-20"><div class="panel-heading"><div><h2>Controller details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device identifier',val(status,['deviceId','id','name'])],['Signal strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware version',val(status,['firmwareVersion','firmware'])],['Backup battery (V)',status.batteryVoltage],['Backup power active',status.backupPowerActive],['Pending offline events',status.pendingEvents],['Last successful sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div><span>${k}</span><strong>${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
       <div class="content-grid">
         <section class="panel panel-wide" id="admin-shared-activity-slot">Loading shared activity…</section>
-        <section class="panel"><div class="panel-heading"><div><h2>Remote maintenance requests</h2><p>Requests are queued for compatible firmware to process.</p></div></div>
-          <div class="form-stack">
-            <button class="btn btn-light" id="cmd-status">Request status refresh</button>
-            <button class="btn btn-light" id="cmd-reconnect">Request Wi-Fi reconnect</button>
-            <button class="btn btn-light" id="cmd-restart">Request device restart</button>
-          </div>
-          <p class="form-note">Only use restart when the firmware explicitly supports it and the device is safe to restart. A queued request does not prove the device received or executed it.</p>
+        <section class="panel"><div class="panel-heading"><div><h2>System Diagnostics</h2><p>Read-only checks of system services and feeding status.</p></div></div>
+          <button type="button" class="btn btn-primary btn-wide" id="run-diagnostics">Run System Diagnostics</button>
+          <p class="form-note">View service health and feeding status in a dedicated report. No device commands are sent.</p>
         </section>
       </div>
-      <section class="panel mt-20"><div class="panel-heading"><div><h2>Recent remote requests</h2><p>Newest requests and their current stored status</p></div></div>
-        ${commands.length?`<div class="table-scroll"><table><thead><tr><th>Requested</th><th>Action</th><th>Requested by</th><th>Status</th></tr></thead><tbody>${commands.map(c=>`<tr><td>${fmtDate(c.createdAt)}</td><td>${escapeHtml(c.type||'Request')}</td><td>${escapeHtml(c.createdByName||c.createdByEmail||'Admin')}<br><small>${escapeHtml(c.createdByRole||'Admin')}</small></td><td>${statusBadge(c.status||'pending')}</td></tr>`).join('')}</tbody></table></div>`:emptyState('No maintenance requests','Requests created here will appear after they are stored in Firebase.')}
-      </section>
 `;
     mountUserManagement();
-    const queueCommand=async(type)=>{
-      const labels={request_status:'Request status refresh',reconnect_wifi:'Request Wi-Fi reconnect',restart_device:'Request device restart'};
-      const done=await adminActionDialog({title:labels[type],detail:'Queue a maintenance request. Execution requires compatible ESP32 firmware; restart only when safe.',action:'Queue request',pending:'Saving request…',run:async()=>{await api('/api/device-commands',{method:'POST',body:JSON.stringify({type})});return 'Request queued in Firebase. Device execution is not confirmed.';}});
-      if(done && page==='device-settings') await renderDeviceSettings();
+    const diagnosticButton=body.querySelector('#run-diagnostics');
+    diagnosticButton.onclick=()=>{
+      if(document.querySelector('.system-diag-dialog')) return;
+      if(!document.getElementById('system-diag-css')){const link=document.createElement('link');link.id='system-diag-css';link.rel='stylesheet';link.href='/css/system-diagnostics.css?v=2';document.head.appendChild(link);}
+      const dialog=document.createElement('dialog');
+      dialog.className='system-diag-dialog';
+      dialog.setAttribute('aria-labelledby','system-diag-title');
+      dialog.innerHTML=`<header class="sd-header"><button type="button" class="sd-x" aria-label="Close diagnostics">×</button><img src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez logo"><div class="sd-brand">ENRIQUEZ AUTOMATED FEEDER</div><h2 id="system-diag-title">System Diagnostics</h2><p>Read-only system health report</p></header><div class="sd-body" aria-live="polite"></div><footer class="sd-footer"><button type="button" class="btn btn-light sd-close">Close</button><button type="button" class="btn btn-primary sd-run">Run again</button></footer>`;
+      const results=dialog.querySelector('.sd-body'), run=dialog.querySelector('.sd-run');
+      let controller;
+      const close=()=>dialog.close();
+      dialog.querySelector('.sd-x').onclick=close;
+      dialog.querySelector('.sd-close').onclick=close;
+      dialog.addEventListener('close',()=>{controller?.abort();dialog.remove();if(diagnosticButton.isConnected)diagnosticButton.focus();},{once:true});
+      document.body.appendChild(dialog);
+      dialog.showModal();
+      async function check(){
+        run.disabled=true;
+        results.innerHTML='<div class="sd-loading"><span class="sd-spinner"></span><strong>Checking system services…</strong><p>Please wait for the latest available data.</p></div>';
+        controller=new AbortController();
+        const timer=setTimeout(()=>controller.abort(),12000);
+        try {
+          const response=await fetch('/api/admin/diagnostics',{credentials:'same-origin',cache:'no-store',signal:controller.signal});
+          if(!response.ok) throw new Error(response.status===401?'Session expired. Sign in again.':response.status===403?'Admin access required.':'Diagnostics unavailable. Try again later.');
+          const result=await response.json();
+          if(!Array.isArray(result.checks)) throw new Error('Invalid diagnostics response.');
+          if(!dialog.open || version!==routeVersion) return;
+          const tone=c=>['good','warn','bad','neutral'].includes(c.tone)?c.tone:'neutral';
+          results.innerHTML=`<div class="sd-summary"><strong>${result.checks.length} checks returned</strong><small>${escapeHtml(fmtDate(result.checkedAt))}</small></div><div class="sd-list">${result.checks.map(c=>`<article class="sd-item"><div class="sd-copy"><strong>${escapeHtml(c.name)}</strong><p>${escapeHtml(c.detail)}</p></div><span class="sd-pill sd-${tone(c)}">${escapeHtml(c.status)}</span></article>`).join('')}</div><p class="sd-note">Results are a snapshot, not a hardware test. No settings or device commands were changed.</p>`;
+        } catch(err){if(dialog.open)results.textContent=err.name==='AbortError'?'Diagnostics timed out. Try again.':err.message||'Diagnostics unavailable.';}
+        finally{clearTimeout(timer);run.disabled=false;}
+      }
+      run.onclick=check;
+      check();
     };
-    document.getElementById('cmd-status').onclick=()=>queueCommand('request_status');
-    document.getElementById('cmd-reconnect').onclick=()=>queueCommand('reconnect_wifi');
-    document.getElementById('cmd-restart').onclick=()=>queueCommand('restart_device');
     await mountSharedActivity(version);
   }
 
@@ -1122,8 +1141,8 @@ const rows = (d.hogs || []).map(h => {
     const infoBody=document.getElementById('info-dialog-body');
     infoDialog.classList.add('farm-guide'); const logo=document.createElement('img');logo.src='/images/enriquez-automated-feeder-logo.png';logo.alt='Enriquez Automated Feeder';logo.className='guide-logo';infoTitle.before(logo);
     const infoContents={
-      'about-system':['About the system',`<h3>Enriquez Automated Feeder</h3><p>The website supports scheduled dry-feed dispensing for three hog feeding positions at Enriquez Piggery Farm. The ESP32 controller reports measurements and operating results through Firebase. Automated feeding reduces routine entry into hog pens but does not diagnose or prevent ASF by itself.</p><h3>System features</h3><p>Dashboard summarizes feeding activity and connectivity. Feeding Schedule manages feeding times and target weights. Feeding Records provides measured results and printable reports. Anomaly Detection presents rule-based events, while Alerts & Notifications provides operational notices and farm announcements.</p><h3>Account administration</h3><p>Device & Administration is reserved for Admin accounts. It combines controller diagnostics, remote configuration, maintenance requests and user management. Farm Owner can review records and anomalies; Farm Worker can use the dashboard, schedules, alerts and personal settings.</p>`],
-      'help-system':['Help & user guide',`<h3>Getting started</h3><p>Sign in with your registered email and password. New accounts begin as Farm Worker; an Admin can assign a different role after verifying identity.</p><h3>Feeding operations</h3><p>Open Feeding Schedule, choose the hog position, time and target quantity, then save. Check existing schedules to avoid overlaps. Live progress reflects controller reports. Review Feeding Records and use the PDF export to retain a copy of dispensing history.</p><h3>Monitoring and alerts</h3><p>Check Dashboard for connectivity. Review Anomaly Detection if your role permits it. Alerts & Notifications shows stored events; authorized users can send announcements, including Unknown when a category is uncertain. Android delivery depends on connectivity and notification permissions.</p><h3>Personal settings</h3><p>Save your preferred time format, records per page and PDF layout in Settings. These preferences apply in the current browser. Use the account actions to change your password or request a reset email.</p><h3>Administration</h3><p>Admin users can inspect controller details, manage roles and remove accounts. Remote maintenance requires compatible firmware. Verify power, Wi-Fi and feeding status before retrying a failed operation.</p>`],
+      'about-system':['About the system',`<h3>Enriquez Automated Feeder</h3><p>The website supports scheduled dry-feed dispensing for three hog feeding positions at Enriquez Piggery Farm. The ESP32 controller reports measurements and operating results through Firebase. Automated feeding reduces routine entry into hog pens but does not diagnose or prevent ASF by itself.</p><h3>System features</h3><p>Dashboard summarizes feeding activity and connectivity. Feeding Schedule manages feeding times and target weights. Feeding Records provides measured results and printable reports. Anomaly Detection presents rule-based events, while Alerts & Notifications provides operational notices and farm announcements.</p><h3>Account administration</h3><p>Device & Administration is reserved for Admin accounts. It combines controller details, read-only system diagnostics, shared activity and user management. Farm Owner can review records and anomalies; Farm Worker can use the dashboard, schedules, alerts and personal settings.</p>`],
+      'help-system':['Help & user guide',`<h3>Getting started</h3><p>Sign in with your registered email and password. New accounts begin as Farm Worker; an Admin can assign a different role after verifying identity.</p><h3>Feeding operations</h3><p>Open Feeding Schedule, choose the hog position, time and target quantity, then save. Check existing schedules to avoid overlaps. Live progress reflects controller reports. Review Feeding Records and use the PDF export to retain a copy of dispensing history.</p><h3>Monitoring and alerts</h3><p>Check Dashboard for connectivity. Review Anomaly Detection if your role permits it. Alerts & Notifications shows stored events; authorized users can send announcements, including Unknown when a category is uncertain. Android delivery depends on connectivity and notification permissions.</p><h3>Personal settings</h3><p>Save your preferred time format, records per page and PDF layout in Settings. These preferences apply in the current browser. Use the account actions to change your password or request a reset email.</p><h3>Administration</h3><p>Admin users can inspect controller details, manage roles and remove accounts. System Diagnostics reports stored status without sending hardware commands. Verify power, Wi-Fi and feeding status before retrying a failed operation.</p>`],
       'privacy-system':['Data & safety information',`<h3>Account protection</h3><p>Firebase Authentication verifies sign-in credentials. Role checks restrict sensitive actions. Use a unique password and sign out on shared devices. Never share passwords or reset links.</p><h3>Farm records</h3><p>Schedules, dispensing measurements, alerts and activity history support operational review. Keep exported reports within authorized farm personnel. Account removal deletes sign-in access and account-specific registrations and schedules; historical feeding and activity records are retained.</p><h3>Safe operation</h3><p>Dispensed weight is not proof of consumption. Rule-based alerts identify defined operating conditions, not animal disease. Check the feeder safely and isolate power before maintenance. A reachable website does not guarantee the controller is online.</p><h3>Preferences and connectivity</h3><p>Display and report preferences are stored in this browser. Real-time monitoring and Android notifications require connectivity. Remote configuration is not confirmed until supported firmware acknowledges it.</p>`]
     };
     Object.entries(infoContents).forEach(([id,[title,content]])=>{
