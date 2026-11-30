@@ -109,6 +109,7 @@ struct Hog {
   float grams=0;
   unsigned long started=0, duration=0;
   String reason="";
+  bool dischargeWarning=false;
   bool backup=false, eligible=false, success=false;
   float backupGramsPerSecond=0;
 } hog[3];
@@ -371,6 +372,7 @@ void reportHog(int i,bool complete) {
   e["estimated"]=hog[i].backup;
   if(complete) {
     e["endReason"]=hog[i].reason;
+    e["dischargeWarning"]=hog[i].dischargeWarning;
     e["dispenseDurationMs"]=hog[i].duration;
     JsonObject pir=e["pir"].to<JsonObject>();
     pir["valid"]=millis()>120000; // warm-up only; DOES NOT prove PIR health
@@ -418,6 +420,7 @@ void finishCycle() {
   for(int i=0;i<3;i++) if(hog[i].enabled) {
     if(note.length()) note+="; ";
     note+="Hog "+String(i+1)+": "+hog[i].reason;
+    if(hog[i].dischargeWarning) note+=" (release unverified; inspect tray)";
     if(hog[i].backup) note+=" (estimated "+String((int)hog[i].grams)+"g, "+String(hog[i].duration)+"ms)";
   }
   finishCommand(cycleFailed?"failed":"completed",note);
@@ -870,12 +873,17 @@ if (criticalFault) {
 
         float remaining = scale[i].get_units(1) * 1000.0f;
 
-        if (!isfinite(remaining) ||
-            remaining < -100 ||
-            remaining > EMPTY_TRAY_THRESHOLD_G) {
-
-          hog[i].reason = "discharge_unverified";
+        if (!isfinite(remaining) || remaining < -100 || remaining > 5500) {
+          hog[i].reason = "sensor_fault";
           cycleFailed = true;
+          notifyHog(i, "hx711_fault", "Invalid weight during discharge verification");
+        } else if (remaining > EMPTY_TRAY_THRESHOLD_G) {
+
+          // Preserve the dispensing result; release is a separate warning.
+          hog[i].dischargeWarning = true;
+          Serial.printf("[WARNING] Hog %d release unverified; remaining %.1f g\n", i+1, remaining);
+          notifyHog(i, "discharge_unverified",
+            "Release unverified; inspect weighing tray. Dispensing result: " + hog[i].reason);
         }
       }
     }
