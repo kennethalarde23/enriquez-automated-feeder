@@ -159,6 +159,20 @@ function liveDeviceStatus(raw) {
   const online = Number.isFinite(timestamp) && age >= -30000 && age < DEVICE_OFFLINE_AFTER_MS;
   return { ...device, online, status: online ? 'Online' : 'Offline', lastSeen };
 }
+const outageMonitor = () => require('./outage-monitor').createMonitor(db, paths, dispatchHostedPush);
+async function checkOutage() {
+  if (!firebaseReady) return;
+  await outageMonitor().check((await db.ref(paths.device).get()).val());
+}
+// External scheduler must call this endpoint independently of the farm connection.
+app.get('/api/outage-monitor', requireFirebase, async (req,res)=>{
+  res.set('Cache-Control','no-store');
+  const secret=process.env.CRON_SECRET;
+  if (!secret || secret.length<24 || !safeTokenMatch(req.get('authorization'),`Bearer ${secret}`)) return res.status(401).json({error:'Unauthorized'});
+  try { await checkOutage(); res.json({ok:true}); }
+  catch(e){console.error('[OUTAGE]',e.message);res.status(500).json({error:'Monitor failed'});}
+});
+if (!process.env.VERCEL && require.main===module) setInterval(()=>checkOutage().catch(e=>console.error('[OUTAGE]',e.message)),15000).unref();
 const numeric = value => Number.isFinite(Number(value)) ? Number(value) : null;
 const pick = (obj, keys) => { for (const key of keys) if (obj && obj[key] !== undefined && obj[key] !== null) return obj[key]; return null; };
 // ESP32 sync endpoint: protected by a dedicated device token, not a browser session.
@@ -261,7 +275,9 @@ app.post('/api/device/sync', requireFirebase, async (req, res) => {
       ...(typeof status.rtcTime === 'string' && Number.isFinite(Date.parse(status.rtcTime)) ? { rtcTime: status.rtcTime } : {}),
       ...(typeof status.backupPowerActive === 'boolean' ? { backupPowerActive: status.backupPowerActive } : {})
     };
+    const previousStatus=(await db.ref(paths.device).get()).val();
     await db.ref(paths.device).update(safeStatus);
+    try { await outageMonitor().heartbeat(previousStatus,safeStatus); } catch(e){console.error('[OUTAGE]',e.message);}
     res.json({ ok: true, acceptedEventIds: accepted, acceptedCount: accepted.length, pendingEventsReported: safeStatus.pendingEvents, syncedAt: now });
   } catch (err) {
     console.error('ESP32 sync failed:', err.message);

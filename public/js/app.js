@@ -193,7 +193,7 @@
         <div class="rbad-position-details"><div><span>Last PIR event</span><strong>${escapeHtml(kind?(['motion_started','delayed_motion'].includes(kind)?`Hog ${i} is possibly eating`:pirLabels[kind]||kind):'Not reported')}</strong></div>
         <div><span>Last detected time</span><strong>${escapeHtml(updated?fmtDate(updated):'No data')}</strong></div>
         <div><span>Last activity duration</span><strong>${escapeHtml(kind==='motion_ended'?pirDuration(s.durationMs):'—')}</strong></div>
-        <div><span>Monitoring session</span><strong>${escapeHtml(s.sessionId?String(s.sessionId).slice(0,24):'Not reported')}</strong></div></div>
+        </div>
         <p class="rbad-freshness ${isRecent?'is-fresh':'is-stale'}">${isRecent?'● Recent PIR event (within 15 min)':'● No Recent Activity'}</p></article>`;
     }).join('');
     const pirRows=pirEvents.map(e=>{
