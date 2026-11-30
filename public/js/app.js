@@ -932,24 +932,29 @@ const rows = (d.hogs || []).map(h => {
     ]);
     if (version !== routeVersion) return;
     const status = data.deviceStatus || {};
+    if(!document.getElementById("system-diag-css")){const link=document.createElement("link");link.id="system-diag-css";link.rel="stylesheet";link.href="/css/system-diagnostics.css?v=4";document.head.appendChild(link);}
     body.innerHTML = `
-      <section class="panel mt-20"><div class="panel-heading"><div><h2>Controller details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device identifier',val(status,['deviceId','id','name'])],['Signal strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware version',val(status,['firmwareVersion','firmware'])],['Backup battery (V)',status.batteryVoltage],['Backup power active',status.backupPowerActive],['Pending offline events',status.pendingEvents],['Last successful sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div><span>${k}</span><strong>${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
+      <section class="panel mt-20 admin-controller-modern"><div class="panel-heading"><div><h2>Controller details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device identifier',val(status,['deviceId','id','name'])],['Signal strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware version',val(status,['firmwareVersion','firmware'])],['Backup battery (V)',status.batteryVoltage],['Backup power active',status.backupPowerActive],['Pending offline events',status.pendingEvents],['Last successful sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div><span>${k}</span><strong>${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
       <div class="content-grid">
         <section class="panel panel-wide" id="admin-shared-activity-slot">Loading shared activity…</section>
-        <section class="panel"><div class="panel-heading"><div><h2>System Diagnostics</h2><p>Read-only checks of system services and feeding status.</p></div></div>
+        <section class="panel admin-diagnostics-modern"><div class="panel-heading"><div><h2>System Diagnostics</h2><p>Read-only checks of system services and feeding status.</p></div></div>
           <button type="button" class="btn btn-primary btn-wide" id="run-diagnostics">Run System Diagnostics</button>
           <p class="form-note">View service health and feeding status in a dedicated report. No device commands are sent.</p>
           <button type="button" class="btn btn-primary btn-wide" id="run-network-test">Network Performance Test</button>
           <p class="form-note">Measure browser-to-backend HTTP latency without the ESP32.</p>
+<button type="button" class="btn btn-primary btn-wide" id="run-response-test">System Response Time Test</button><p class="form-note">Record observed motor activation during supervised feeding.</p>
+<button type="button" class="btn btn-primary btn-wide" id="run-delivery-test">Packet Delivery Rate Test</button><p class="form-note">Verify independently recorded sent IDs against stored feeding logs.</p>
         </section>
       </div>
 `;
     mountUserManagement();
+    body.querySelector('#run-response-test').onclick=()=>openEvaluationTest('response');
+    body.querySelector('#run-delivery-test').onclick=()=>openEvaluationTest('delivery');
     body.querySelector('#run-network-test').onclick = () => openNetworkTest();
     const diagnosticButton=body.querySelector('#run-diagnostics');
     diagnosticButton.onclick=()=>{
       if(document.querySelector('.system-diag-dialog')) return;
-      if(!document.getElementById('system-diag-css')){const link=document.createElement('link');link.id='system-diag-css';link.rel='stylesheet';link.href='/css/system-diagnostics.css?v=3';document.head.appendChild(link);}
+      if(!document.getElementById('system-diag-css')){const link=document.createElement('link');link.id='system-diag-css';link.rel='stylesheet';link.href='/css/system-diagnostics.css?v=4';document.head.appendChild(link);}
       const dialog=document.createElement('dialog');
       dialog.className='system-diag-dialog';
       dialog.setAttribute('aria-labelledby','system-diag-title');
@@ -987,7 +992,7 @@ const rows = (d.hogs || []).map(h => {
   function openNetworkTest() {
     if (!mayAccess('device-settings') || document.querySelector('.system-diag-dialog')) return;
     if (!document.getElementById('system-diag-css')) {
-      const link=document.createElement('link'); link.id='system-diag-css'; link.rel='stylesheet'; link.href='/css/system-diagnostics.css?v=3'; document.head.appendChild(link);
+      const link=document.createElement('link'); link.id='system-diag-css'; link.rel='stylesheet'; link.href='/css/system-diagnostics.css?v=4'; document.head.appendChild(link);
     }
     const dialog=document.createElement('dialog'); dialog.className='system-diag-dialog network-test-dialog';
     dialog.setAttribute('aria-labelledby','network-test-title');
@@ -1029,6 +1034,21 @@ const rows = (d.hogs || []).map(h => {
       const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='network-test-'+started.replace(/[:.]/g,'-')+'.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
     };
     dialog.showModal();
+  }
+
+  function openEvaluationTest(mode) {
+    if (!mayAccess('device-settings') || document.querySelector('.system-diag-dialog')) return;
+    const response = mode === 'response';
+    const dialog=document.createElement('dialog'); dialog.className='system-diag-dialog evaluation-dialog';
+    dialog.setAttribute('aria-labelledby','evaluation-title');
+    dialog.innerHTML=`<header class="sd-header"><button type="button" class="sd-x" aria-label="Close">×</button><img src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez logo"><div class="sd-brand">ENRIQUEZ AUTOMATED FEEDER</div><h2 id="evaluation-title">${response?'System Response Time':'Packet Delivery Rate'}</h2><p>${response?'Observed schedule-to-motor activation':'ESP32 feeding-log delivery verification'}</p></header><div class="sd-body"><p class="sd-note">${response?'Use an existing supervised feeding schedule. Start at its due time and stop when the motor visibly activates. This timer never sends a device command. Human reaction time applies.':'Enter 30 unique completion-event IDs independently recorded from actual ESP32 transmission evidence. Do not copy IDs from received records. The test reads existing Firebase feeding records; retries with the same ID count once.'}</p>${response?`<div class="eval-clock">0.00 s</div><label>Trial reference <input class="eval-ref" maxlength="100" placeholder="Schedule / hog / observation"></label><div class="eval-actions"><button class="btn btn-primary eval-start">Start timing</button><button class="btn btn-light eval-stop" disabled>Motor activated</button><button class="btn btn-light eval-fail" disabled>No activation</button></div><p class="sd-note">10 trials; at least 9 within 15 seconds. No activation by 15 seconds is a failed trial.</p>`:`<label>Sent event IDs (one per line)<textarea class="eval-ids" rows="6" placeholder="Enter independently observed event IDs"></textarea></label><button class="btn btn-primary eval-check">Verify stored records</button><p class="sd-note">30 unique IDs; at least 29 must be stored. This is application-level log delivery, not raw IP packet loss.</p>`}<p class="eval-status" role="status">Ready.</p><div class="nt-metrics"></div><div class="nt-table"></div></div><footer class="sd-footer"><button class="btn btn-light sd-close">Close</button><button class="btn btn-light eval-export" disabled>Export CSV</button></footer>`;
+    document.body.append(dialog); const q=s=>dialog.querySelector(s); let rows=[], start=null, timer=null, started='', closed=false, ref='';
+    const status=q('.eval-status'), exportBtn=q('.eval-export');
+    const render=()=>{const pass=rows.filter(r=>r.pass).length; const times=rows.filter(r=>r.seconds!==null&&r.seconds!==undefined).map(r=>r.seconds); const planned=response?10:30; const metrics=response?[['Trials',`${rows.length}/10`],['Within 15 s',`${pass}/10`],['Average observed',times.length?(times.reduce((a,b)=>a+b,0)/times.length).toFixed(2)+' s':'—'],['Range',times.length?Math.min(...times).toFixed(2)+'–'+Math.max(...times).toFixed(2)+' s':'—']]:[['Sent',rows.length],['Received',pass],['Missing',rows.length-pass],['Delivery rate',rows.length?(100*pass/rows.length).toFixed(2)+'%':'—']]; q('.nt-metrics').innerHTML=metrics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join(''); q('.nt-table').innerHTML='<table><thead><tr><th>Trial / ID</th><th>Result</th></tr></thead><tbody>'+rows.map(r=>`<tr><td>${escapeHtml(r.id)}</td><td>${escapeHtml(r.result)}</td></tr>`).join('')+'</tbody></table>'; exportBtn.disabled=!rows.length; status.textContent=rows.length===planned?`${pass>=(response?9:29)?'PASS':'FAIL'} — ${pass}/${planned}`:`${rows.length}/${planned} recorded; test incomplete.`;};
+    const close=()=>dialog.close(); q('.sd-x').onclick=q('.sd-close').onclick=close; dialog.addEventListener('close',()=>{closed=true;clearInterval(timer);dialog.remove();body.querySelector(response?'#run-response-test':'#run-delivery-test')?.focus();},{once:true});
+    if(response){const a=q('.eval-start'), b=q('.eval-stop'), c=q('.eval-fail'), input=q('.eval-ref'); const finish=activated=>{if(start===null)return;const elapsed=(performance.now()-start)/1000;clearInterval(timer);start=null;const pass=activated&&elapsed<=15;rows.push({id:ref,seconds:activated?elapsed:null,pass,result:activated?elapsed.toFixed(2)+' s — '+(pass?'Pass':'Fail'):'No activation observed — Fail',trigger:started});q('.eval-clock').textContent=activated?elapsed.toFixed(2)+' s':'No activation';a.disabled=rows.length>=10;b.disabled=c.disabled=true;input.disabled=false;render();};a.onclick=()=>{if(start!==null||rows.length>=10)return;ref=input.value.trim();if(!ref){status.textContent='Enter a trial reference first.';return;}started=new Date().toISOString();start=performance.now();a.disabled=input.disabled=true;b.disabled=c.disabled=false;status.textContent='Timing physical activation…';timer=setInterval(()=>{const elapsed=(performance.now()-start)/1000;q('.eval-clock').textContent=elapsed.toFixed(2)+' s';if(elapsed>=15)finish(false);},50);};b.onclick=()=>finish(true);c.onclick=()=>finish(false);}
+    else {const check=q('.eval-check');check.onclick=async()=>{const ids=q('.eval-ids').value.trim().split(/\s+/).filter(Boolean);if(ids.length!==30||new Set(ids).size!==30||ids.some(id=>! /^[A-Za-z0-9_-]{8,100}$/.test(id))){status.textContent='Enter exactly 30 distinct valid event IDs (8–100 characters).';return;}check.disabled=q('.eval-ids').disabled=true;rows=[];render();status.textContent='Reading stored feeding records…';try{const data=await api('/api/feeding-records',{cache:'no-store'});if(closed)return;if(!Array.isArray(data.records))throw new Error('Invalid record response');const stored=new Set(data.records.filter(r=>r.kind==='feeding_complete').map(r=>String(r.eventId)));started=new Date().toISOString();rows=ids.map(id=>({id,pass:stored.has(id),result:stored.has(id)?'Received':'Not found'}));render();}catch(e){if(!closed)status.textContent='Verification unavailable: '+e.message;}finally{if(!closed)check.disabled=q('.eval-ids').disabled=false;}};}
+    exportBtn.onclick=()=>{const cell=v=>'"'+String(v??'').replace(/^[=+\-@\t\r]/,"'$&").replace(/"/g,'""')+'"';const csv=[['Test',mode],['Export UTC',new Date().toISOString()],['Trial reference / event ID','Trigger UTC','Observed seconds','Pass','Result'],...rows.map(r=>[r.id,r.trigger||'',r.seconds??'',r.pass,r.result])].map(r=>r.map(cell).join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=mode+'-test-'+Date.now()+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};render();dialog.showModal();
   }
 
   function adminActionDialog({title,detail,action,pending,run}) {
