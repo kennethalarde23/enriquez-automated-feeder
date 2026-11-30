@@ -471,19 +471,20 @@ app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
     }
     const percentage = percentFromWeight(weightKg);
     const band=stockBand(percentage), timestamp=new Date().toISOString();
-    const notificationKey=db.ref(paths.notifications).push().key;
+    const day = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]);
+    const date = Object.fromEntries(day);
+    const key = `stock_${date.year}${date.month}${date.day}_${band}`;
     const stock = {deviceId,weightKg:Number(weightKg.toFixed(3)),capacityKg:Number(capacityKg.toFixed(3)),percentage,status:band,source:'ESP32_HX711',updatedAt:timestamp};
-    const tx=await db.ref(paths.stock).transaction(old=>{
-      const previous=stockPercentOf(old);
-      const changed=previous===null || stockBand(previous)!==band;
-      return {...stock,alertKey:changed && band!=='NORMAL'?notificationKey:(band==='NORMAL'?null:old?.alertKey||notificationKey)};
-    },undefined,false);
-    const saved=tx.snapshot.val();
-    if(saved?.alertKey && band!=='NORMAL') {
-      const key=saved.alertKey;
+    await db.ref(paths.stock).set(stock);
+    if(band!=='NORMAL') {
       const item={title:band==='CRITICAL'?'Critical feed stock':'Low feed stock warning',message:`Feed stock is ${percentage}%. ${band==='CRITICAL'?'Refill required before scheduling.':'Please refill the main container.'}`,type:band==='CRITICAL'?'alert':'warning',timestamp,source:'esp32'};
-      const notice=await db.ref(`${paths.notifications}/${key}`).transaction(old=>old===null?item:undefined,undefined,false);
-      if(notice.committed) await dispatchHostedPush('notification:'+key,item.title,item.message,item.type);
+      // Persistent daily deduplication survives server restarts and alert deletion.
+      const claim=await db.ref(`stockAlertDaily/${key}`).transaction(old=>old===null?{timestamp}:undefined,undefined,false);
+      if(claim.committed) {
+        try { await db.ref(`${paths.notifications}/${key}`).set(item); }
+        catch(err) { await db.ref(`stockAlertDaily/${key}`).remove(); throw err; }
+        await dispatchHostedPush('notification:'+key,item.title,item.message,item.type);
+      }
     }
     return res.json({ ok: true, feedStock: stock });
   } catch (err) {
@@ -1333,9 +1334,16 @@ app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
         title,message,type:kind==='no_motion'?'warning':'info',status:'Open',timestamp,source:'esp32-pir'
       };
     }
+    if (kind === 'motion_started' || kind === 'motion_ended') {
+      const title = kind === 'motion_started' ? `Hog ${hog} is possibly eating` : `Hog ${hog} feeding-area activity ended`;
+      const message = kind === 'motion_started' ? `Motion detected after feed release at Hog ${hog}.` : `Motion ended at Hog ${hog}. Activity duration: ${Math.floor(durationMs/60000)}m ${Math.floor(durationMs%60000/1000)}s.`;
+      updates[`${paths.notifications}/pir_${eventId}`] = {eventId,sessionId,deviceId,hog,title,message,type:'info',timestamp:record.timestamp,source:'esp32-pir'};
+    }
     await db.ref().update(updates);
     const alert = updates[`${paths.anomalies}/pir_${eventId}`];
-    if (alert) await dispatchHostedPush('anomaly:pir_'+eventId, alert.title, alert.message);
+    if (alert) await dispatchHostedPush('anomaly:pir_'+eventId, alert.title, alert.message, alert.type);
+    const activityNotice=updates[`${paths.notifications}/pir_${eventId}`];
+    if(activityNotice) await dispatchHostedPush('notification:pir_'+eventId,activityNotice.title,activityNotice.message,activityNotice.type);
     return res.json({ok:true,eventId});
   } catch (err) {
     console.error('PIR event failed:',err.message);
