@@ -1383,6 +1383,44 @@ app.post('/api/account/email-verification', ...protectedApi, async (req,res) => 
   } catch(e) { console.error('[EMAIL VERIFY]',e.code); res.status(500).json({error:'Could not send verification email.'}); }
 });
 
+// Read-only diagnostics: never invoke scheduler recovery or send device commands.
+app.get('/api/admin/diagnostics', ...protectedApi, requireAdmin, async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const checks = [];
+  const add = (name, status, tone, detail) => checks.push({name,status,tone,detail});
+  add('Backend API','Operational','good','Authenticated diagnostics request received.');
+  add('Firebase database','Connected','good','Admin role lookup succeeded.');
+  add('Feeding scheduler',AUTO_SCHEDULE_ENABLED?'Enabled':'Disabled',AUTO_SCHEDULE_ENABLED?'good':'warn','Configuration only; execution is not verified.');
+  const rtc = process.env.ENABLE_RTC_OFFLINE === 'true';
+  add('RTC offline scheduling',rtc?'Enabled':'Disabled',rtc?'good':'neutral','Configuration only; local storage and RTC execution are not verified.');
+  add('FCM configuration',firebaseReady?'Initialized':'Unavailable',firebaseReady?'neutral':'warn','Firebase Admin initialized; notification delivery is not tested.');
+  const readOnly = async (path) => {
+    let timer;
+    try { return await Promise.race([db.ref(path).get(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Read timeout')),4000);})]); }
+    finally { clearTimeout(timer); }
+  };
+  const [device,commands] = await Promise.allSettled([readOnly(paths.device),readOnly(paths.commands)]);
+  if(device.status==='fulfilled') {
+    const raw=device.value.val(); const d=liveDeviceStatus(raw);
+    add('ESP32 connectivity',d.online?'Online':d.lastSeen?'Offline':'Not reported',d.online?'good':'warn','Based on the existing 35-second heartbeat threshold.');
+    add('Pending offline events',Number.isInteger(raw?.pendingEvents)?String(raw.pendingEvents):'Not reported','neutral','Last reported count; may be stale while offline.');
+  } else add('ESP32 connectivity','Unavailable','warn','Device status could not be read.');
+  if(commands.status==='fulfilled') {
+    const list=Object.values(commands.value.val()||{}).filter(c=>c?.type==='feeding_assignment');
+    const now=Date.now();
+    const stale=list.filter(c=>rtcClaimTimedOut(c,now)).length;
+    const claimed=list.filter(c=>c.status==='claimed').length;
+    const pending=list.filter(c=>c.status==='pending'&&(c.claim||!Number.isFinite(Date.parse(c.expiresAt))||Date.parse(c.expiresAt)>now)).length;
+    const unverified=list.filter(c=>c.recoveryReason==='rtc_result_timeout').length;
+    add('Claimed feeding commands',String(claimed),claimed?'warn':'good','Includes reserved offline schedules; not proof of active dispensing.');
+    add('Pending feeding commands',String(pending),pending?'warn':'good','Pending commands that may still block operations.');
+    add('Overdue RTC reservations',String(stale),stale?'warn':'good','Uses existing RTC timeout policy; no reservations are changed.');
+    add('Unverified RTC results',String(unverified),unverified?'warn':'good','Missing results do not prove feeding failed physically.');
+    add('Account deletion feeding guard',claimed||pending||unverified?'Blocked':'No feeding blocker found',claimed||pending||unverified?'warn':'good','Snapshot of existing feeding guard only; other deletion restrictions still apply.');
+  } else add('Feeding command checks','Unavailable','warn','Command records could not be read.');
+  res.json({checks,checkedAt:new Date().toISOString()});
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found.' }));
