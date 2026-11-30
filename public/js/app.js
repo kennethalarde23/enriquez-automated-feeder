@@ -108,6 +108,26 @@
     if (!items.length) return emptyState(emptyTitle, emptyDetail);
     return `<div class="event-list">${items.slice(0,20).map(a=>`<div class="event-row"><span class="event-dot"></span><div><strong>${escapeHtml(a.actorName||a.actor?.name||a.createdByName||a.actorEmail||a.actor?.email||'Unknown user')} <small>· ${escapeHtml(a.actorRole||a.actor?.role||'Role unknown')}</small></strong><p>${escapeHtml(a.action||'Changed item')}${a.entity?' — '+escapeHtml(a.entity):''}</p><small>${escapeHtml(a.actorEmail||a.actor?.email||'')} · ${fmtDate(a.timestamp)}</small></div></div>`).join('')}</div>`;
   }
+  // Historical cleanup controls; selection survives pagination and pauses automatic refresh.
+  let historyCleanupBusy=false;
+  function mountHistoryCleanup(container, nodes, records, kind, label){
+    if(role!=='Admin'||!container)return;
+    const bar=document.createElement('div');bar.className='history-cleanup';
+    bar.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0';
+    const select=document.createElement('input');select.type='checkbox';select.setAttribute('aria-label','Select all loaded '+label);
+    const caption=document.createElement('label');caption.append(select,document.createTextNode(' Select all loaded'));
+    const selected=document.createElement('button'), all=document.createElement('button');
+    for(const b of [selected,all]){b.type='button';b.className='btn btn-danger-outline';}
+    all.textContent='Delete all'; const checks=[];
+    [...nodes].forEach((node,i)=>{const r=records[i];if(!r||r.storageKey==null)return;const c=document.createElement('input');c.type='checkbox';c.className='history-cleanup-check';c.setAttribute('aria-label','Select record '+(i+1));const cell=document.createElement(node.tagName==='TR'?'td':'span');cell.append(c);node.prepend(cell);checks.push({c,r});c.onchange=draw;});
+    if(nodes[0]?.tagName==='TR'&&checks.length){const header=nodes[0].closest('table')?.tHead?.rows[0];if(header){const th=document.createElement('th');th.textContent='Select';header.prepend(th);}}
+    function draw(){const n=checks.filter(x=>x.c.checked).length;selected.textContent='Delete selected ('+n+')';selected.disabled=!n||historyCleanupBusy;select.checked=!!checks.length&&n===checks.length;select.indeterminate=n>0&&n<checks.length;all.disabled=historyCleanupBusy;}
+    select.onchange=()=>{checks.forEach(x=>x.c.checked=select.checked);draw();};
+    async function remove(every){if(historyCleanupBusy)return;const items=checks.filter(x=>x.c.checked).map(({r})=>({id:String(r.storageKey),source:kind==='alerts'||kind==='anomalies'?r.source:kind}));if(!every&&!items.length)return;
+      historyCleanupBusy=true;draw();try{if(!window.confirm('Permanently delete '+(every?'ALL stored':items.length+' selected')+' '+label+' from Firebase? This cannot be undone.'))return;
+      const result=await api('/api/admin/history-cleanup',{method:'POST',body:JSON.stringify({kind,all:every,items,confirm:'DELETE'})});checks.forEach(x=>x.c.checked=false);message(result.deleted+' records deleted.','success');await loadPage();}catch(err){message(err.message,'error');}finally{historyCleanupBusy=false;draw();}}
+    selected.onclick=()=>remove(false);all.onclick=()=>remove(true);bar.append(caption,selected,all);container.prepend(bar);draw();
+  }
   async function renderAnomaly() {
     const version = routeVersion;
     const [statusResult, alertResult, pirResult] = await Promise.allSettled([api('/api/feeding-status'), api('/api/alerts'), api('/api/pir-activity')]);
@@ -200,6 +220,8 @@
     <section class="panel"><div class="panel-heading"><div><h2>Monitoring health</h2><p>Separate backend availability from device freshness</p></div></div>
       <div class="detail-list spacious"><div><span>Feeding status API</span><strong class="rbad-health-ok">● Available</strong></div><div><span>Fresh device positions</span><strong>${reporting} of 3</strong></div><div><span>Alert history API</span><strong class="${alertsAvailable?'rbad-health-ok':'rbad-health-error'}">${alertsAvailable?'● Available':'● Unavailable'}</strong></div><div><span>Last successful status API check</span><strong>${escapeHtml(new Date().toLocaleString())}</strong></div></div>
       <p class="rbad-explainer">API availability only confirms that stored data can be retrieved. Device freshness is checked separately. Neither API response proves the ESP32 is online or that anomaly detection is running.</p><a href="/feeding-schedule.html" class="btn btn-light btn-wide">View live feeding progress →</a></section></div></div>`;
+    if(pirAvailable)mountHistoryCleanup(body.querySelector('.pir-table-heading'),body.querySelectorAll('.pir-activity-table tbody tr'),pirEvents.slice(0,30),'pir','PIR activity records');
+    if(alertsAvailable){const list=body.querySelector('.rbad-event-list');if(list)mountHistoryCleanup(list.parentElement,list.querySelectorAll('.rbad-event'),sortedEvents.slice(0,12),'alerts','alerts and notifications (including anomalies)');}
   }
 
   // Group recent shared activity by account, without merging users who share a display name.
@@ -641,6 +663,7 @@
     if (version !== routeVersion) return;
     body.innerHTML=`<section class="panel"><div class="panel-heading"><div><h2>Feeding history</h2><p>Feed dispensed as measured by the system; this is not individual hog consumption.</p></div><button class="btn btn-primary export-records-green" id="export-records">Export PDF ↓</button></div><div class="table-scroll"><table id="records-table"><thead><tr><th>Recorded at</th><th>Tray / destination</th><th>Feed dispensed</th><th>Target amount</th><th>Status</th></tr></thead><tbody>${recordRows(d.records)}</tbody></table></div></section>`;
     document.getElementById('export-records').onclick=()=>exportPdfReport('Feeding Records',d.records);
+    mountHistoryCleanup(body.querySelector('.table-scroll'),body.querySelectorAll('#records-table tbody tr'),d.records,'records','feeding records');
     paginateTable(document.getElementById('records-table'),[10,25,50].includes(Number(localStorage.getItem('enriquez-pref-page')))?Number(localStorage.getItem('enriquez-pref-page')):10);
   }
   async function renderSchedules() {
@@ -913,6 +936,7 @@ const rows = (d.hogs || []).map(h => {
     const markup=`<div class="content-grid"><section class="panel"><div class="panel-heading"><div><h2>Send a farm announcement</h2><p>Save an announcement to Firebase and trigger automatic push notifications for registered Android devices.</p></div></div><form id="notification-form" class="form-stack"><label>Type<select id="notification-type"><option value="info">Information</option><option value="success">Success</option><option value="warning">Warning</option><option value="danger">Alert</option><option value="unknown">Unknown</option></select></label><label>Title<input id="notification-title" maxlength="120" required placeholder="Enter title"></label><label>Message<textarea id="notification-message" rows="4" maxlength="1000" required placeholder="Enter message"></textarea></label><button class="btn btn-primary btn-wide">Send announcement →</button></form><p class="form-note">Announcements are stored in Firebase. Android push delivery is handled automatically by the running notification service. Delivery depends on device connectivity and notification settings.</p></section><section class="panel" id="announcement-events"><div class="panel-heading"><div><h2>Rule-based events & notifications</h2><p>Events currently stored in Firebase</p></div></div>${d.alerts.length?`<div class="event-list">${d.alerts.map(a=>`<div class="event-row"><span class="event-dot ${escapeHtml(a.type||'info')}"></span><div><strong>${escapeHtml(val(a,['title','rule','type','name'])||a.source||'Event')}</strong><p>${escapeHtml(val(a,['message','description','details'])||'No details stored.')}</p><small>${escapeHtml(a.source||'system')} · ${fmtDate(val(a,['timestamp','createdAt','time']))}</small></div>${statusBadge(val(a,['status'])||'Recorded')}</div>`).join('')}</div>`:emptyState('No alerts recorded','Low-feed, connectivity, or feeding anomaly events will appear after the system records them.')}</section></div>`;
     const existing = body.querySelector('#announcement-events');
     if (existing) { const temp = document.createElement('template'); temp.innerHTML = markup; existing.replaceWith(temp.content.querySelector('#announcement-events')); } else { body.innerHTML = markup; }
+    mountHistoryCleanup(body.querySelector('#announcement-events'),body.querySelectorAll('#announcement-events .event-row'),d.alerts,'alerts','alerts and notifications');
     paginateTableLikeEvents(body.querySelector('.event-list'), 5);
     const form = document.getElementById('notification-form');
     if (!form.onsubmit) form.onsubmit=async e=>{e.preventDefault(); const button=form.querySelector('button'); if(button.disabled)return; button.disabled=true; const fields=[...form.querySelectorAll('input,select,textarea')]; fields.forEach(f=>f.disabled=true); try{const result=await api('/api/notifications',{method:'POST',body:JSON.stringify({type:fields[0].value,title:fields[1].value,message:fields[2].value})}); if(!form.isConnected)return; form.reset(); const push=result.push; if(push?.accepted>0) message(`Announcement saved. FCM accepted ${push.accepted} device(s); ${push.failed||0} failed.`,'success'); else if(push?.background) message('Announcement saved. Local notification service handles push delivery.','success'); else message('Announcement saved, but push delivery was not confirmed. Check Vercel logs and registered Android devices.','info'); await renderAlerts();}catch(err){if(form.isConnected)message(err.message,'error');}finally{button.disabled=false;fields.forEach(f=>f.disabled=false);}};
@@ -1338,7 +1362,7 @@ const rows = (d.hogs || []).map(h => {
   window.addEventListener('online', refreshConnectivity);
   window.addEventListener('offline', () => paintConnectivity('unknown'));
   loadPage();
-  setInterval(()=>{if(page==='anomaly')loadPage();},10000);
+  setInterval(()=>{if(page==='anomaly'&&!historyCleanupBusy&&!document.querySelector('.history-cleanup-check:checked'))loadPage();},10000);
   // Refresh dashboard/device/record views periodically without showing fake placeholder data.
-  setInterval(()=>{ if(['dashboard','device','records','alerts'].includes(page) && !document.hidden && !(page==='dashboard' && (selectedActivityIds.size || document.querySelector('.permission-overlay')))) loadPage(); },5000);
+  setInterval(()=>{ if(['dashboard','device','records','alerts'].includes(page) && !document.hidden && !historyCleanupBusy && !document.querySelector('.history-cleanup-check:checked') && !(page==='dashboard' && (selectedActivityIds.size || document.querySelector('.permission-overlay')))) loadPage(); },5000);
 })();

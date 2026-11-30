@@ -144,8 +144,8 @@ async function writeActivity(req, action, entity, details = {}) {
 const read = async (key) => (await db.ref(paths[key]).get()).val();
 const objectValues = value => {
   if (!value) return [];
-  if (Array.isArray(value)) return value.filter(Boolean);
-  if (typeof value === 'object') return Object.entries(value).map(([id, item]) => ({ id, ...(item && typeof item === 'object' ? item : { value: item }) }));
+  if (Array.isArray(value)) return Object.entries(value).filter(([,v])=>v!=null).map(([id,item])=>({...item,id,storageKey:id}));
+  if (typeof value === 'object') return Object.entries(value).map(([id, item]) => ({ ...(item && typeof item === 'object' ? item : { value: item }), id, storageKey:id }));
   return [];
 };
 // Device is considered online only while its heartbeat is fresh.
@@ -508,6 +508,25 @@ app.get('/api/summary', ...protectedApi, async (req, res) => {
     res.set('Cache-Control', 'no-store');
     res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= 20, critical:stockPercent!==null && stockPercent<=10 }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
   } catch (err) { res.status(500).json({ error: 'Could not read dashboard data.', detail: err.message }); }
+});
+// Admin-only historical cleanup. Never delete command IDs: scheduler uses them for replay prevention.
+app.post('/api/admin/history-cleanup', ...protectedApi, adminOnly, async (req,res)=>{
+  try {
+    const {kind, all, items, confirm}=req.body||{};
+    const allowed={records:[paths.records], alerts:[paths.anomalies,paths.notifications], anomalies:[paths.anomalies], pir:['pirActivity']};
+    if(!Object.prototype.hasOwnProperty.call(allowed,kind)||confirm!=='DELETE'||typeof all!=='boolean'||(!all&&(!Array.isArray(items)||!items.length||items.length>10000))) return res.status(400).json({error:'Invalid cleanup request.'});
+    const roots=allowed[kind];
+    const snapshots=await Promise.all(roots.map(path=>db.ref(path).get()));
+    const updates={}; let count=0;
+    for(let i=0;i<roots.length;i++){
+      const path=roots[i]; const values=snapshots[i].val()||{};
+      const source=path===paths.notifications?'notification':path===paths.anomalies?'anomaly':kind;
+      const selected=new Set(all?Object.keys(values):items.filter(x=>x&&x.source===source&&typeof x.id==='string').map(x=>x.id));
+      for(const id of Object.keys(values)) if(selected.has(id)) {updates[`${path}/${id}`]=null;count++;}
+    }
+    if(count) await db.ref().update(updates);
+    res.json({deleted:count});
+  } catch(err){console.error('History cleanup:',err.message);res.status(500).json({error:'Cleanup failed. Refresh and verify remaining records.'});}
 });
 app.get('/api/feeding-records', ...protectedApi, ownerOrAdmin, async (req, res) => {
   try {
