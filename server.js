@@ -494,13 +494,23 @@ app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
         weightKg < 0 || weightKg > capacityKg * 1.2) {
       return res.status(400).json({ error: 'Invalid calibrated stock weight or capacity.' });
     }
-    const percentage = percentFromWeight(weightKg);
-    const band=stockBand(percentage), timestamp=new Date().toISOString();
+    const timestamp=new Date().toISOString();
+    const tx=await db.ref(paths.stock).transaction(old=>{
+      const now=Date.parse(timestamp);
+      if(Date.parse(old?.updatedAt||'')>now) return undefined;
+      const samples=Object.values(old?.samples||{}).filter(x=>typeof x?.kg==='number' && Number.isFinite(x.kg) && x.kg>=0 && x.kg<=capacityKg*1.2 && now-Date.parse(x.at)>=0 && now-Date.parse(x.at)<=120000).slice(-2);
+      samples.push({kg:weightKg,at:timestamp});
+      const sorted=samples.map(x=>x.kg).sort((a,b)=>a-b);
+      const displayWeightKg=sorted.length===3?sorted[1]:weightKg;
+      const percentage=percentFromWeight(displayWeightKg);
+      return {deviceId,weightKg:Number(weightKg.toFixed(3)),displayWeightKg,capacityKg,percentage,status:stockBand(percentage),source:'ESP32_HX711',updatedAt:timestamp,samples};
+    },undefined,false);
+    const stock=tx.snapshot.val();
+    if(!tx.committed) return res.json({ok:true,feedStock:stock});
+    const percentage=stock.percentage, band=stock.status;
     const day = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]);
     const date = Object.fromEntries(day);
     const key = `stock_${date.year}${date.month}${date.day}_${band}`;
-    const stock = {deviceId,weightKg:Number(weightKg.toFixed(3)),capacityKg:Number(capacityKg.toFixed(3)),percentage,status:band,source:'ESP32_HX711',updatedAt:timestamp};
-    await db.ref(paths.stock).set(stock);
     if(band!=='NORMAL') {
       const item={title:band==='CRITICAL'?'Critical feed stock':'Low feed stock warning',message:`Feed stock is ${percentage}%. ${band==='CRITICAL'?'Refill required before scheduling.':'Please refill the main container.'}`,type:band==='CRITICAL'?'alert':'warning',timestamp,source:'esp32'};
       // Persistent daily deduplication survives server restarts and alert deletion.
@@ -526,13 +536,15 @@ app.get('/api/summary', ...protectedApi, async (req, res) => {
     const records = objectValues(recordsRaw);
     const anomalies = objectValues(anomaliesRaw);
     const stockObj = stockRaw && typeof stockRaw === 'object' ? stockRaw : { level: stockRaw };
-    const stockPercent = stockPercentOf(stockObj);
+    const rawStockPercent = stockPercentOf(stockObj);
+    const stockPercent = rawStockPercent===null?null:percentFromWeight(typeof stockObj.displayWeightKg==='number'?stockObj.displayWeightKg:stockObj.weightKg);
+    const stockStale=!Number.isFinite(Date.parse(stockObj.updatedAt||'')) || Date.now()-Date.parse(stockObj.updatedAt)>60000;
     const device = liveDeviceStatus(deviceRaw);
     const today = new Date().toISOString().slice(0, 10);
     const todayRecords = records.filter(r => String(pick(r, ['timestamp', 'createdAt', 'date', 'time']) || '').slice(0, 10) === today);
     const feedToday = todayRecords.reduce((sum, r) => sum + (r.estimated===true ? 0 : (numeric(pick(r, ['dispensedWeightKg', 'dispensedKg', 'amountKg', 'weightKg', 'amount', 'weight'])) || 0)), 0);
     res.set('Cache-Control', 'no-store');
-    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= 20, critical:stockPercent!==null && stockPercent<=10 }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).filter(x=>!x.archived).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
+    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, stale:stockStale, rawPercentage:rawStockPercent, low: stockPercent !== null && stockPercent <= 20, critical:rawStockPercent!==null && rawStockPercent<=10 }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).filter(x=>!x.archived).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
   } catch (err) { res.status(500).json({ error: 'Could not read dashboard data.', detail: err.message }); }
 });
 // Admin-only historical cleanup. Never delete command IDs: scheduler uses them for replay prevention.
@@ -583,6 +595,7 @@ app.get('/api/feeding-records', ...protectedApi, ownerOrAdmin, async (req, res) 
   } catch (err) { res.status(500).json({ error: 'Could not read feeding records.', detail: err.message }); }
 });
 app.get('/api/schedules', ...protectedApi, async (req, res) => {
+  res.set('Cache-Control','no-store');
   try {
     const commands = await read('commands') || {};
     for (const [id,c] of Object.entries(commands)) {
@@ -1291,10 +1304,28 @@ app.get('/api/feeding-live', ...protectedApi, async (req,res)=>{
   } catch(e){res.status(500).json({error:e.message});}
 });
 async function archiveFinishedSchedules(current,id) {
-    for(const sid of current.scheduleIds||[]) {
-      const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
-      if(x?.mode==='once' && !x.archived) await sr.transaction(value => value?.mode==='once' && !value.archived && (!value.commandId || value.commandId===id) ? {...value,archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id} : undefined,undefined,false);
-    }
+  if(current?.type!=='feeding_assignment' || current.source!=='schedule') return;
+  const ids=new Set(Array.isArray(current.scheduleIds)?current.scheduleIds:[]);
+  if(current.scheduleId) ids.add(current.scheduleId);
+  const schedules=await read('schedules')||{};
+  // Legacy grouped commands may lack schedule IDs. Match only the exact due minute,
+  // pre-existing one-time schedules and the recorded hog assignments.
+  const match=/^sch_group_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})$/.exec(id);
+  if(!ids.size && match) {
+    const date=`${match[1]}-${match[2]}-${match[3]}`, time=`${match[4]}:${match[5]}`;
+    const candidates=Object.entries(schedules).filter(([,x])=>x?.mode==='once' && !x.archived && x.date===date && x.time===time && Date.parse(x.createdAt)<=Date.parse(current.createdAt) && schedulePens(x.pen).length && schedulePens(x.pen).every(h=>current.assignments?.[h-1]?.enabled===true && Number(current.assignments[h-1].targetGrams)===Math.round(Number(x.amountKg)*1000)));
+    for(const [sid,x] of candidates) if(!candidates.some(([other,y])=>other!==sid && schedulePens(y.pen).some(h=>schedulePens(x.pen).includes(h)))) ids.add(sid);
+  }
+  for(const sid of ids) {
+    const x=schedules[sid];
+    if(x?.mode!=='once' || x.archived) continue;
+    const sr=db.ref(`${paths.schedules}/${sid}`);
+    await sr.transaction(value=>{
+      if(value===null) return null;
+      if(value.mode!=='once'||value.archived||(value.commandId&&value.commandId!==id)||value.createdAt!==x.createdAt||value.date!==x.date||value.time!==x.time) return undefined;
+      return {...value,enabled:false,archived:true,archivedAt:new Date().toISOString(),archiveReason:'attempt_finished',commandId:id};
+    },undefined,false);
+  }
 }
 app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
   if(!deviceAuthorized(req,res))return;
