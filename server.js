@@ -506,15 +506,28 @@ app.get('/api/summary', ...protectedApi, async (req, res) => {
     const todayRecords = records.filter(r => String(pick(r, ['timestamp', 'createdAt', 'date', 'time']) || '').slice(0, 10) === today);
     const feedToday = todayRecords.reduce((sum, r) => sum + (r.estimated===true ? 0 : (numeric(pick(r, ['dispensedWeightKg', 'dispensedKg', 'amountKg', 'weightKg', 'amount', 'weight'])) || 0)), 0);
     res.set('Cache-Control', 'no-store');
-    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= 20, critical:stockPercent!==null && stockPercent<=10 }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
+    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= 20, critical:stockPercent!==null && stockPercent<=10 }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).filter(x=>!x.archived).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
   } catch (err) { res.status(500).json({ error: 'Could not read dashboard data.', detail: err.message }); }
 });
 // Admin-only historical cleanup. Never delete command IDs: scheduler uses them for replay prevention.
+function canHideExecution(c) { return !!c && c.type==='feeding_assignment' && c.source==='schedule' && ['completed','failed','expired'].includes(c.status) && !c.recoveryReason && !c.historyHidden; }
 app.post('/api/admin/history-cleanup', ...protectedApi, adminOnly, async (req,res)=>{
   try {
     const {kind, all, items, confirm}=req.body||{};
-    const allowed={records:[paths.records], alerts:[paths.anomalies,paths.notifications], anomalies:[paths.anomalies], pir:['pirActivity']};
+    const allowed={executions:[paths.commands],records:[paths.records], alerts:[paths.anomalies,paths.notifications], anomalies:[paths.anomalies], pir:['pirActivity']};
     if(!Object.prototype.hasOwnProperty.call(allowed,kind)||confirm!=='DELETE'||typeof all!=='boolean'||(!all&&(!Array.isArray(items)||!items.length||items.length>10000))) return res.status(400).json({error:'Invalid cleanup request.'});
+    if(kind==='executions') {
+      // Retain command IDs and results for replay prevention and late device acknowledgements.
+      const root=db.ref(paths.commands), values=(await root.get()).val()||{};
+      const selected=new Set(all?Object.keys(values):items.filter(x=>x?.source==='executions'&&typeof x.id==='string').map(x=>x.id));
+      let count=0;
+      for(const id of Object.keys(values)) {
+        if(!selected.has(id)||!canHideExecution(values[id])) continue;
+        const tx=await root.child(id).transaction(c=>canHideExecution(c)?{...c,historyHidden:true}:undefined,undefined,false);
+        if(tx.committed) count++;
+      }
+      return res.json({deleted:count});
+    }
     const roots=allowed[kind];
     const snapshots=await Promise.all(roots.map(path=>db.ref(path).get()));
     const updates={}; let count=0;
@@ -1203,18 +1216,19 @@ app.post('/api/device/feeding-progress', requireFirebase, async (req,res)=>{
 app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
   try {
     const [commands, states] = await Promise.all([recoverStaleRtcClaims(),db.ref('feedingStatus').get()]);
-    const history=Object.entries(commands).filter(([,c])=>c?.type==='feeding_assignment')
+    const commandRows=Object.entries(commands).filter(([,c])=>c?.type==='feeding_assignment')
       .map(([id,c])=>({id,source:c.source||'manual',scheduleId:c.scheduleId||null,
         createdAt:c.createdAt,claimedAt:c.claimedAt||null,finishedAt:c.finishedAt||null,
         expiresAt:c.expiresAt||null,status:c.status,deviceNote:c.deviceNote||'',
-        assignments:c.assignments||[]}))
-      .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))).slice(0,25);
+        assignments:c.assignments||[],historyHidden:c.historyHidden===true,canDelete:canHideExecution(c)}))
+      .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+    const history=commandRows.filter(c=>!c.historyHidden).slice(0,25);
     const now=Date.now();
     for(const c of history) if(c.status==='pending' && Date.parse(c.expiresAt)<=now)c.status='expired';
-    const active=history.find(c=>c.status==='claimed')||null;
+    const active=commandRows.find(c=>c.status==='claimed')||null;
     // Show the most recently created command as latest, not an older stuck claim.
     // Keep active separately so the UI can still warn about unresolved feeding.
-    const latest=history[0]||null;
+    const latest=commandRows[0]||null;
     const raw=states.val()||{};
     const hogs=[1,2,3].map(h=>{
       const assignment=latest?.assignments?.[h-1];
