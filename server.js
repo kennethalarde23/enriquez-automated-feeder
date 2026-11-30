@@ -1365,7 +1365,18 @@ app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
         title,message,type:kind==='no_motion'?'warning':'info',status:'Open',timestamp,source:'esp32-pir'
       };
     }
-    if (kind === 'motion_started' || kind === 'motion_ended') {
+    // A short PIR interval is a monitoring warning, not proof of intake or illness.
+    const shortActivity = kind === 'motion_ended' && durationMs > 0 && durationMs < 60000;
+    if (shortActivity) {
+      const seconds = Number((durationMs / 1000).toFixed(3));
+      updates[`${paths.anomalies}/pir_${eventId}`] = {
+        eventId,sessionId,deviceId,hog,rule:'pir_short_activity',
+        title:`Unusually Short Feeding Activity - Hog ${hog}`,
+        message:`Feeding-area movement ended after only ${seconds} seconds. Please inspect the feeding area and check the hog.`,
+        type:'warning',status:'Open',timestamp:record.timestamp,source:'esp32-pir',durationMs
+      };
+    }
+    if (!shortActivity && (kind === 'motion_started' || kind === 'motion_ended')) {
       const title = kind === 'motion_started' ? `Hog ${hog} is possibly eating` : `Hog ${hog} feeding-area activity ended`;
       const message = kind === 'motion_started' ? `Motion detected after feed release at Hog ${hog}.` : `Motion ended at Hog ${hog}. Activity duration: ${Math.floor(durationMs/60000)}m ${Math.floor(durationMs%60000/1000)}s.`;
       updates[`${paths.notifications}/pir_${eventId}`] = {eventId,sessionId,deviceId,hog,title,message,type:'info',timestamp:record.timestamp,source:'esp32-pir'};
