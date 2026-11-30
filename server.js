@@ -607,19 +607,55 @@ app.get('/api/schedules', ...protectedApi, async (req, res) => {
 });
 // Historical one-time schedules remain archived after dispatch, not deleted.
 // Read-only endpoint: keeps existing /api/schedules behavior unchanged.
+// Resolve linked commands, including RTC reservations not yet archived.
+function historicalScheduleInfo(x, id, commands, now=Date.now()) {
+  const linked=Object.entries(commands||{}).filter(([key,c])=>key===x.commandId || c?.scheduleId===id || (Array.isArray(c?.scheduleIds)&&c.scheduleIds.includes(id)));
+  const busy=linked.some(([,c])=>['pending','claimed'].includes(c?.status)||c?.recoveryReason==='rtc_result_timeout');
+  const command=commands?.[x.commandId] || linked.sort((a,b)=>String(b[1]?.createdAt||'').localeCompare(String(a[1]?.createdAt||'')))[0]?.[1];
+  const result=command?.status;
+  const due=x.mode==='once' && /^\d{4}-\d{2}-\d{2}$/.test(x.date||'') && /^\d{2}:\d{2}$/.test(x.time||'') ? Date.parse(`${x.date}T${x.time}:00+08:00`) : NaN;
+  const expired=Number.isFinite(due)&&now>due+60000;
+  const terminal=x.mode==='once'&&['completed','failed','expired'].includes(result);
+  const historical=x.archived===true||terminal||expired;
+  return {historical,busy,result,command,expired};
+}
+app.delete('/api/schedules/history', ...protectedApi, adminOnly, async(req,res)=>{
+  try {
+    if(req.body?.confirm!=='DELETE')return res.status(400).json({error:'Confirmation required.'});
+    const commands=await read('commands')||{};
+    const ref=db.ref(paths.schedules), initial=(await ref.get()).val()||{};
+    const selected=new Set(Object.entries(initial).filter(([id,x])=>x&&historicalScheduleInfo(x,id,commands).historical).map(([id])=>id));
+    let deleted=0, skipped=0;
+    const tx=await ref.transaction(current=>{
+      deleted=0; skipped=0;
+      if(current===null)return null;
+      for(const id of selected){
+        const x=current[id]; if(!x)continue;
+        const info=historicalScheduleInfo(x,id,commands);
+        if(!info.historical||info.busy||JSON.stringify(x)!==JSON.stringify(initial[id])){skipped++;continue;}
+        // Unarchived enabled plans may still be reserved by the RTC scheduler.
+        if(!x.archived&&x.enabled===true&&!['completed','failed','expired'].includes(info.result)){
+          const due=Date.parse(`${x.date}T${x.time}:00+08:00`);
+          if(!Number.isFinite(due)||Date.now()<=due+6*60000){skipped++;continue;}
+        }
+        delete current[id];deleted++;
+      }
+      return current;
+    },undefined,false);
+    if(!tx.committed)return res.status(409).json({error:'Cleanup not committed. Retry.'});
+    try{await writeActivity(req,'Deleted historical schedules',`${deleted} schedules`,{deleted,skipped});}catch(e){console.warn('Cleanup audit failed',e.message);}
+    res.json({ok:true,deleted,skipped});
+  }catch(e){res.status(500).json({error:'Could not delete historical schedules.',detail:e.message});}
+});
 app.get('/api/schedules/history', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
     const [raw, commands] = await Promise.all([read('schedules'), read('commands')]);
     const nowMs = Date.now();
     const farmHistory = ['Admin','Farm Owner'].includes(req.userRole);
     const schedules = objectValues(raw).filter(x => farmHistory || x.createdBy === req.user.uid).map(x => {
-      const command = commands?.[x.commandId];
-      const result = command?.status;
-      const scheduledMs = x.mode === 'once' && /^\d{4}-\d{2}-\d{2}$/.test(x.date || '') && /^\d{2}:\d{2}$/.test(x.time || '') ? Date.parse(`${x.date}T${x.time}:00+08:00`) : NaN;
-      const expired = Number.isFinite(scheduledMs) && nowMs > scheduledMs + 60000;
-      const historical = x.archived === true || expired;
+      const {historical,busy,result,command,expired}=historicalScheduleInfo(x,x.id,commands,nowMs);
       const historyStatus = !historical ? null : result === 'completed' ? 'Completed' : result === 'failed' ? 'Failed' : result === 'expired' ? 'Expired' : x.archived ? 'Archived' : expired ? 'Expired / unverified' : null;
-      return {...x, historyStatus, canDelete: x.createdBy === req.user.uid, executionStatus: result || null, executionNote: command?.deviceNote || null};
+      return {...x, historyStatus, canDelete: !busy && (req.userRole==='Admin'||x.createdBy===req.user.uid), executionStatus: result || null, executionNote: command?.deviceNote || null};
     }).sort((a,b) => String(b.archivedAt || `${b.date || ''}T${b.time || ''}` || b.createdAt).localeCompare(String(a.archivedAt || `${a.date || ''}T${a.time || ''}` || a.createdAt)));
     res.set('Cache-Control','no-store');
     res.json({ schedules: schedules.filter(x=>x.historyStatus) });
@@ -761,7 +797,9 @@ app.delete('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, 
     const ref = db.ref(`${paths.schedules}/${req.params.id}`);
     const snap = await ref.get();
     if (!snap.exists()) return res.status(404).json({ error: 'Schedule not found.' });
-    if (snap.val().createdBy !== req.user.uid) return res.status(403).json({ error: 'You can only manage schedules created by your account.' });
+    const info=historicalScheduleInfo(snap.val(),req.params.id,await read('commands')||{});
+    if(info.historical && info.busy)return res.status(409).json({error:'Schedule has an unresolved controller command.'});
+    if (snap.val().createdBy !== req.user.uid && !(req.userRole==='Admin' && info.historical)) return res.status(403).json({ error: 'You can only manage schedules created by your account.' });
     const previous = snap.val();
     // Delete the plan only. Never revoke a command that may already be stored offline.
     await ref.remove();
@@ -1328,11 +1366,11 @@ async function archiveFinishedSchedules(current,id) {
   }
   for(const sid of ids) {
     const x=schedules[sid];
-    if(x?.mode!=='once' || x.archived) continue;
+    if(x?.mode!=='once' || (x.archived && x.commandId===id && x.enabled===false)) continue;
     const sr=db.ref(`${paths.schedules}/${sid}`);
     await sr.transaction(value=>{
       if(value===null) return null;
-      if(value.mode!=='once'||value.archived||(value.commandId&&value.commandId!==id)||value.createdAt!==x.createdAt||value.date!==x.date||value.time!==x.time) return undefined;
+      if(value.mode!=='once'||(value.commandId&&value.commandId!==id)||value.createdAt!==x.createdAt||value.date!==x.date||value.time!==x.time) return undefined;
       return {...value,enabled:false,archived:true,archivedAt:new Date().toISOString(),archiveReason:'attempt_finished',commandId:id};
     },undefined,false);
   }
@@ -1357,7 +1395,7 @@ app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
       return next;
     },undefined,false);
     if(!tx.committed||!tx.snapshot.val())return res.status(409).json({error:'Command already resolved'});
-    await archiveFinishedSchedules(current,id);
+    await archiveFinishedSchedules(tx.snapshot.val(),id);
     res.json({ok:true});
   }catch(e){res.status(500).json({error:e.message});}
 });

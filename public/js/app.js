@@ -778,8 +778,9 @@
       const signature=JSON.stringify(rows);
       if(host.dataset.signature===signature)return;
       const fields=x=>[x.date||'—',x.time||'—',x.pen||'—',kg(x.amountKg),x.historyStatus,x.executionNote||'—'];
-      host.innerHTML=`<div class="panel-heading"><div><h2>Completed / Archived / Expired Schedules</h2><p class="muted">${rows.length} historical schedules · ${canAdminister?'farm-wide history':'your schedule history'} · retained for review and evaluation.</p></div><button class="btn btn-primary export-records-green" id="export-archived" ${rows.length?'':'disabled'}>Export PDF ↓</button></div><div class="table-scroll"><table><thead><tr>${['Feeding date','Time','Hog pen','Target per hog','Status','Execution note','Actions'].map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.map(x=>`<tr>${fields(x).map((v,i)=>`<td>${i===4?statusBadge(v):escapeHtml(String(v))}</td>`).join('')}<td><button class="mini-btn danger-text" data-archive-delete="${escapeHtml(x.id)}" ${!x.canDelete||['pending','claimed'].includes(x.executionStatus)?'disabled':''} title="${!x.canDelete?'Only the schedule creator can delete this record.':'Delete historical schedule'}">Delete</button></td></tr>`).join(''):'<tr><td colspan="7">No historical schedules yet.</td></tr>'}</tbody></table></div>`;
+      host.innerHTML=`<div class="panel-heading"><div><h2>Completed / Archived / Expired Schedules</h2><p class="muted">${rows.length} historical schedules · ${canAdminister?'farm-wide history':'your schedule history'} · retained for review and evaluation.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap">${isDeviceAdmin?`<button class="btn btn-danger" id="delete-all-archived" ${rows.some(x=>x.canDelete)?'':'disabled'}>Delete All</button>`:''}<button class="btn btn-primary export-records-green" id="export-archived" ${rows.length?'':'disabled'}>Export PDF ↓</button></div></div><div class="table-scroll"><table><thead><tr>${['Feeding date','Time','Hog pen','Target per hog','Status','Execution note','Actions'].map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.map(x=>`<tr>${fields(x).map((v,i)=>`<td>${i===4?statusBadge(v):escapeHtml(String(v))}</td>`).join('')}<td><button class="mini-btn danger-text" data-archive-delete="${escapeHtml(x.id)}" ${!x.canDelete||['pending','claimed'].includes(x.executionStatus)?'disabled':''} title="${!x.canDelete?'This record is restricted or has an unresolved controller command.':'Delete historical schedule'}">Delete</button></td></tr>`).join(''):'<tr><td colspan="7">No historical schedules yet.</td></tr>'}</tbody></table></div>`;
       host.dataset.signature=signature;
+      const clear=host.querySelector('#delete-all-archived');if(clear)clear.onclick=()=>showArchiveCleanupDialog(rows.length);
       host.querySelector('#export-archived').onclick=()=>exportEvidence('Completed / Archived / Expired Schedules',['Feeding date','Time','Hog pen','Target per hog','Status','Execution note'],rows.map(fields),'Historical schedule records for Chapter 4. Archived or expired plans do not establish successful feed delivery.');
       host.querySelectorAll('[data-archive-delete]').forEach(b=>b.onclick=()=>showScheduleDeleteDialog(b.dataset.archiveDelete,null,true));
       paginateTable(host.querySelector('table'),10,'archivedSchedules');
@@ -875,6 +876,21 @@ const rows = (d.hogs || []).map(h => {
     finally {liveRefreshInFlight=false;}
   }
   setInterval(refreshFeedingProgress,3000);
+  function showArchiveCleanupDialog(count){
+    document.getElementById('schedule-delete-dialog')?.remove();
+    const overlay=document.createElement('div');overlay.id='schedule-delete-dialog';overlay.className='permission-overlay schedule-delete-overlay';
+    overlay.innerHTML=`<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true"><div class="permission-icon schedule-delete-icon">!</div><h2>Delete all historical schedules?</h2><p>Remove eligible historical schedules across all accounts and pages from Firebase (${count} currently displayed in total). Active and unresolved schedules, feeding records and execution history are retained. This cannot be undone.</p><div class="permission-actions schedule-delete-actions"><button class="btn btn-light" id="archive-cancel">Cancel</button><button class="btn btn-danger" id="archive-confirm">Delete All</button></div></section>`;
+    document.body.appendChild(overlay);
+    overlay.querySelector('#archive-cancel').onclick=()=>overlay.remove();
+    overlay.querySelector('#archive-confirm').onclick=async()=>{
+      overlay.querySelector('#archive-confirm').disabled=true;overlay.querySelector('#archive-cancel').disabled=true;
+      try{const result=await api('/api/schedules/history',{method:'DELETE',body:JSON.stringify({confirm:'DELETE'})});
+        const host=document.getElementById('archived-schedules');if(host)delete host.dataset.signature;
+        await renderSchedules();
+        showScheduleDeleteResult(overlay,!result.skipped,`${result.deleted} historical schedules deleted`,`${result.skipped} protected or changed schedules retained.`);
+      }catch(e){showScheduleDeleteResult(overlay,false,'Cleanup failed',e.message);}
+    };
+  }
   function showScheduleDeleteDialog(scheduleId, row, archived=false) {
     document.getElementById('schedule-delete-dialog')?.remove();
     const pen = row?.children?.[1]?.textContent?.trim() || 'this feeding schedule';
@@ -882,7 +898,7 @@ const rows = (d.hogs || []).map(h => {
     const overlay = document.createElement('div');
     overlay.id = 'schedule-delete-dialog';
     overlay.className = 'permission-overlay schedule-delete-overlay';
-    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">${archived?'Delete historical schedule?':'Delete feeding schedule?'}</h2><p id="schedule-delete-description">${archived?'This removes the historical schedule from your account. Feeding records and execution history are retained. This cannot be undone.':`Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone. Any feeding command already reserved or stored on the ESP32 may still execute once; deletion does not cancel it.`}</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete Schedule</button></div></section>`;
+    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">${archived?'Delete historical schedule?':'Delete feeding schedule?'}</h2><p id="schedule-delete-description">${archived?'This permanently removes the historical schedule from Firebase. Feeding records and execution history are retained. This cannot be undone.':`Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone. Any feeding command already reserved or stored on the ESP32 may still execute once; deletion does not cancel it.`}</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete Schedule</button></div></section>`;
     document.body.appendChild(overlay);
     const close = () => overlay.remove();
     overlay.querySelector('#cancel-schedule-delete').onclick = close;
@@ -972,7 +988,7 @@ const rows = (d.hogs || []).map(h => {
     const dialog = overlay.querySelector('.schedule-delete-dialog');
     dialog.setAttribute('role', success ? 'dialog' : 'alertdialog');
     dialog.removeAttribute('aria-describedby');
-    dialog.innerHTML = `<div class="permission-icon ${success ? 'schedule-delete-success-icon' : 'schedule-delete-icon'}">${success ? '✓' : '!'}</div><h2 id="schedule-delete-result-title">${escapeHtml(title)}</h2><div class="permission-actions schedule-delete-actions"><button type="button" class="btn ${success ? 'btn-primary' : 'btn-light'}" id="close-schedule-delete-result">${success ? 'Done' : 'Close'}</button></div>`;
+    dialog.innerHTML = `<div class="permission-icon ${success ? 'schedule-delete-success-icon' : 'schedule-delete-icon'}">${success ? '✓' : '!'}</div><h2 id="schedule-delete-result-title">${escapeHtml(title)}</h2><p>${escapeHtml(detail||'')}</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn ${success ? 'btn-primary' : 'btn-light'}" id="close-schedule-delete-result">${success ? 'Done' : 'Close'}</button></div>`;
     overlay.querySelector('#close-schedule-delete-result').onclick = () => overlay.remove();
     overlay.querySelector('#close-schedule-delete-result').focus();
   }
