@@ -601,7 +601,7 @@ app.get('/api/schedules', ...protectedApi, async (req, res) => {
     for (const [id,c] of Object.entries(commands)) {
       if (c?.type==='feeding_assignment' && ['completed','failed','expired'].includes(c.status)) await archiveFinishedSchedules(c,id);
     }
-    res.json({ schedules: objectValues(await read('schedules')).filter(x=>!x.archived && x.createdBy === req.user.uid) });
+    res.json({ schedules: objectValues(await read('schedules')).filter(x=>!x.archived && x.createdBy === req.user.uid && !(x.mode==='once' && x.date && x.date < scheduleClock().isoDate)) });
   }
   catch (err) { res.status(500).json({ error: 'Could not read schedules.', detail: err.message }); }
 });
@@ -609,9 +609,15 @@ app.get('/api/schedules', ...protectedApi, async (req, res) => {
 // Read-only endpoint: keeps existing /api/schedules behavior unchanged.
 app.get('/api/schedules/history', ...protectedApi, async (req, res) => {
   try {
-    const schedules = objectValues(await read('schedules'))
-      .filter(x => x.createdBy === req.user.uid)
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const [raw, commands] = await Promise.all([read('schedules'), read('commands')]);
+    const clock = scheduleClock();
+    const schedules = objectValues(raw).filter(x => x.createdBy === req.user.uid).map(x => {
+      const command = commands?.[x.commandId];
+      const result = command?.status;
+      const expired = x.mode === 'once' && x.date && x.time && x.date < clock.isoDate && !command;
+      const historyStatus = result === 'completed' ? 'Completed' : result === 'failed' ? 'Failed' : result === 'expired' ? 'Expired' : x.archived ? 'Archived' : expired ? 'Expired' : null;
+      return {...x, historyStatus, executionStatus: result || null, executionNote: command?.deviceNote || null};
+    }).sort((a,b) => String(b.archivedAt || `${b.date || ''}T${b.time || ''}` || b.createdAt).localeCompare(String(a.archivedAt || `${a.date || ''}T${a.time || ''}` || a.createdAt)));
     res.json({ schedules });
   } catch (err) {
     res.status(500).json({ error: 'Could not read schedule history.' });

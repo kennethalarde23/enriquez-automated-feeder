@@ -731,6 +731,9 @@
     <div class="mt-20"><section class="panel"><div class="panel-heading"><div><h2>Add Schedule</h2></div></div><form id="schedule-form" class="form-stack"><label>Hog Pen<select id="schedule-pen" required><option value="1">Hog Pen 1</option><option value="2">Hog Pen 2</option><option value="3">Hog Pen 3</option><option value="1,2">Hog Pens 1 &amp; 2</option><option value="1,3">Hog Pens 1 &amp; 3</option><option value="2,3">Hog Pens 2 &amp; 3</option><option value="1,2,3">All Hog Pens (1, 2 &amp; 3)</option></select></label><label>Schedule Type<select id="schedule-mode"><option value="once">One-time (remove from active list after attempt)</option><option value="weekly">Weekly recurring (7 days, morning/noon/afternoon)</option></select></label><label id="once-date-label">Feeding Date<input type="date" id="schedule-date" required></label><label id="once-time-label">Feeding Time<input type="time" id="schedule-time" required></label><div id="weekly-meals" style="display:none"><p class="form-note">Every day (Monday–Sunday). Choose the three feeding times below. You can change each time freely.</p><div class="content-grid"><label>Morning<input type="time" id="meal-morning" value="07:00"></label><label>Noon<input type="time" id="meal-noon" value="12:00"></label><label>Afternoon<input type="time" id="meal-afternoon" value="17:00"></label></div></div><label>Target Amount per Hog (kg)<input type="number" id="schedule-amount" min="0.1" max="4" step="0.01" placeholder="Enter kg" required></label><button class="btn btn-primary btn-wide" type="submit">Save Schedule →</button></form></section></div>
     <p class="form-note mt-20">Schedule actions are recorded for administrator review.</p>`;
     body.insertAdjacentHTML('beforeend','<div id="live-feeding-panel" aria-live="polite"></div>');
+    body.insertAdjacentHTML('beforeend','<section class="panel mt-20" id="archived-schedules"></section>');
+    await refreshArchivedSchedules(version);
+    if(version!==routeVersion)return;
     refreshFeedingProgress();
     const modeEl=document.getElementById('schedule-mode'), dateEl=document.getElementById('schedule-date');
     dateEl.min=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
@@ -764,6 +767,23 @@
     bulkButton.onclick=()=>showBulkScheduleDeleteDialog(checks().filter(c=>c.checked).map(c=>c.value),checks().length);
     paginateTable(body.querySelector('.panel table'),10);
 
+  }
+  async function refreshArchivedSchedules(version=routeVersion) {
+    const host=document.getElementById('archived-schedules');
+    if(!host || host.querySelector('.history-pagination:focus-within'))return;
+    try {
+      const data=await api('/api/schedules/history',{cache:'no-store'});
+      if(version!==routeVersion || !host.isConnected)return;
+      const rows=(data.schedules||[]).filter(x=>x.historyStatus);
+      const signature=JSON.stringify(rows);
+      if(host.dataset.signature===signature)return;
+      const fields=x=>[x.date||'—',x.time||'—',x.pen||'—',kg(x.amountKg),x.historyStatus,x.executionNote||'—'];
+      host.innerHTML=`<div class="panel-heading"><div><h2>Completed / Archived / Expired Schedules</h2><p class="muted">${rows.length} historical schedules · retained for review and evaluation.</p></div><button class="btn btn-primary export-records-green" id="export-archived" ${rows.length?'':'disabled'}>Export PDF ↓</button></div><div class="table-scroll"><table><thead><tr>${['Feeding date','Time','Hog pen','Target per hog','Status','Execution note','Actions'].map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.map(x=>`<tr>${fields(x).map((v,i)=>`<td>${i===4?statusBadge(v):escapeHtml(String(v))}</td>`).join('')}<td><button class="mini-btn danger-text" data-archive-delete="${escapeHtml(x.id)}" ${['pending','claimed'].includes(x.executionStatus)?'disabled':''}>Delete</button></td></tr>`).join(''):'<tr><td colspan="7">No historical schedules yet.</td></tr>'}</tbody></table></div>`;
+      host.dataset.signature=signature;
+      host.querySelector('#export-archived').onclick=()=>exportEvidence('Completed / Archived / Expired Schedules',['Feeding date','Time','Hog pen','Target per hog','Status','Execution note'],rows.map(fields),'Historical schedule records for Chapter 4. Archived or expired plans do not establish successful feed delivery.');
+      host.querySelectorAll('[data-archive-delete]').forEach(b=>b.onclick=()=>showScheduleDeleteDialog(b.dataset.archiveDelete,null,true));
+      paginateTable(host.querySelector('table'),10,'archivedSchedules');
+    } catch(e) {if(!host.dataset.signature)host.textContent='Schedule history unavailable. Refresh to retry.';}
   }
   // Refresh progress independently of the schedule form; only device-reported grams advance bars.
   let lastLiveNotification='';
@@ -829,6 +849,7 @@ const rows = (d.hogs || []).map(h => {
         paginateTable(panel.querySelector('#execution-history-table table'),10,'executions');
       }
       if(d.latest && ['completed','failed','expired'].includes(d.latest.status)){const list=await api('/api/schedules',{cache:'no-store'});if(page==='schedules'&&version===routeVersion){const ids=new Set((list.schedules||[]).map(x=>String(x.id)));for(const checkbox of body.querySelectorAll('.schedule-row-check'))if(!ids.has(checkbox.value))checkbox.closest('tr')?.remove();const all=body.querySelector('#select-all-schedules');if(all){all.checked=false;all.disabled=!body.querySelector('.schedule-row-check');all.dispatchEvent(new Event('change'));}}}
+      await refreshArchivedSchedules(version);
       // Establish a baseline on first load: historical failures must not trigger a new alert.
       // Notify only when a command ID/status changes while this page is being observed.
       const observed=d.active || d.latest;
@@ -854,14 +875,14 @@ const rows = (d.hogs || []).map(h => {
     finally {liveRefreshInFlight=false;}
   }
   setInterval(refreshFeedingProgress,3000);
-  function showScheduleDeleteDialog(scheduleId, row) {
+  function showScheduleDeleteDialog(scheduleId, row, archived=false) {
     document.getElementById('schedule-delete-dialog')?.remove();
     const pen = row?.children?.[1]?.textContent?.trim() || 'this feeding schedule';
     const time = row?.children?.[0]?.textContent?.trim() || '';
     const overlay = document.createElement('div');
     overlay.id = 'schedule-delete-dialog';
     overlay.className = 'permission-overlay schedule-delete-overlay';
-    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">Delete feeding schedule?</h2><p id="schedule-delete-description">Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone. Any feeding command already reserved or stored on the ESP32 may still execute once; deletion does not cancel it.</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete Schedule</button></div></section>`;
+    overlay.innerHTML = `<section class="permission-dialog schedule-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-description"><div class="permission-icon schedule-delete-icon">!</div><h2 id="schedule-delete-title">${archived?'Delete historical schedule?':'Delete feeding schedule?'}</h2><p id="schedule-delete-description">${archived?'This removes the historical schedule from your account. Feeding records and execution history are retained. This cannot be undone.':`Are you sure you want to delete the schedule for <strong>${escapeHtml(pen)}</strong>${time ? ` at <strong>${escapeHtml(time)}</strong>` : ''}? This action cannot be undone. Any feeding command already reserved or stored on the ESP32 may still execute once; deletion does not cancel it.`}</p><div class="permission-actions schedule-delete-actions"><button type="button" class="btn btn-light" id="cancel-schedule-delete">Cancel</button><button type="button" class="btn btn-danger" id="confirm-schedule-delete">Delete Schedule</button></div></section>`;
     document.body.appendChild(overlay);
     const close = () => overlay.remove();
     overlay.querySelector('#cancel-schedule-delete').onclick = close;
