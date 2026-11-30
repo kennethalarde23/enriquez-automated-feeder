@@ -1322,6 +1322,20 @@ app.put('/api/admin/users/:uid/role', ...protectedApi, adminOnly, async (req,res
     res.json({message:'Account role saved successfully.'});
   } catch(e) { console.error('[ROLE]',e.code); res.status(500).json({error:'Could not save account role.'}); }
 });
+// Account-specific guard: historical timeout records remain available for late results.
+function accountFeedingBlocker(uid, schedules, commands, now=Date.now()) {
+  const owned = new Set(Object.entries(schedules).filter(([,x])=>x?.createdBy===uid).map(([id])=>id));
+  return Object.values(commands).some(c=>{
+    if(c?.type!=='feeding_assignment') return false;
+    const live=c.status==='claimed' || (c.status==='pending' && (c.claim || !Number.isFinite(Date.parse(c.expiresAt)) || Date.parse(c.expiresAt)>now));
+    if(!live) return false;
+    if(c.createdBy===uid) return true;
+    if(Array.isArray(c.scheduleIds) && c.scheduleIds.length) {
+      return c.scheduleIds.some(id=>owned.has(id) || !schedules[id] || !schedules[id].createdBy);
+    }
+    return !c.createdBy || c.createdBy==='system-scheduler';
+  });
+}
 // Account deletion: never revoke or replay a feeding command stored on the controller.
 app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) => {
   const uid=req.params.uid;
@@ -1337,7 +1351,7 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
     const owned=Object.entries(schedules).filter(([,x])=>x?.createdBy===uid);
     if(owned.some(([,x])=>!x.archived && x.enabled===true)) return res.status(409).json({error:'Pause or delete this account’s active feeding schedules first, then retry account deletion.'});
     const commands=(await read('commands'))||{};
-    if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed' || (c.status==='pending' && (c.claim || !Number.isFinite(Date.parse(c.expiresAt)) || Date.parse(c.expiresAt)>Date.now())) || c.recoveryReason==='rtc_result_timeout'))) return res.status(409).json({error:'A feeding command is active or its result is unverified. Confirm the controller is idle and reconcile the command before deleting accounts.'});
+    if(accountFeedingBlocker(uid,schedules,commands)) return res.status(409).json({error:'An active or reserved feeding command belongs to this account or has unknown ownership. Wait for safe completion before deleting this account.'});
     // Disable access before cleanup; if cleanup fails, leave the account disabled for a safe retry.
     await auth.updateUser(uid,{disabled:true});
     await auth.revokeRefreshTokens(uid);
@@ -1348,9 +1362,15 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
     }
     const latest=(await read('schedules'))||{};
     if(Object.values(latest).some(x=>x?.createdBy===uid && !x.archived && x.enabled===true)) return res.status(409).json({error:'An active schedule was found during cleanup. Account access is disabled; resolve the schedule before retrying.'});
-    // Keep archived plans and historical feeding/audit records. Remove only inactive plans.
+    const latestCommands=(await read('commands'))||{};
+    if(accountFeedingBlocker(uid,latest,latestCommands)) return res.status(409).json({error:'An active or reserved feeding command was found during cleanup. Account access is disabled; wait for safe completion before retrying.'});
+    // Preserve historical and unresolved RTC references for late-result reconciliation.
+    const unresolvedIds=new Set(Object.values(latestCommands).filter(c=>c?.recoveryReason==='rtc_result_timeout').flatMap(c=>Array.isArray(c.scheduleIds)?c.scheduleIds:[]));
     const updates={};
-    for(const [id,x] of Object.entries(latest)) if(x?.createdBy===uid && !x.archived) updates[`${paths.schedules}/${id}`]=null;
+    for(const [id,x] of Object.entries(latest)) if(x?.createdBy===uid && !x.archived) {
+      if(unresolvedIds.has(id)) updates[`${paths.schedules}/${id}`]={...x,enabled:false,archived:true,archivedAt:new Date().toISOString(),archiveReason:'account_deleted_unverified_result'};
+      else updates[`${paths.schedules}/${id}`]=null;
+    }
     updates[`notificationDevices/${uid}`]=null;
     updates[`userRoles/${uid}`]=null;
     await db.ref().update(updates);
@@ -1422,7 +1442,7 @@ app.get('/api/admin/diagnostics', ...protectedApi, requireAdmin, async (_req, re
     add('Pending feeding commands',String(pending),pending?'warn':'good','Pending commands that may still block operations.');
     add('Overdue RTC reservations',String(stale),stale?'warn':'good','Uses existing RTC timeout policy; no reservations are changed.');
     add('Unverified RTC results',String(unverified),unverified?'warn':'good','Missing results do not prove feeding failed physically.');
-    add('Account deletion feeding guard',claimed||pending||unverified?'Blocked':'No feeding blocker found',claimed||pending||unverified?'warn':'good','Snapshot of existing feeding guard only; other deletion restrictions still apply.');
+    add('Account deletion feeding guard',claimed||pending?'Account-specific check':'No live feeding blocker',claimed||pending?'warn':'good','Deletion checks command ownership and active schedules. Historical unverified results alone do not block deletion.');
   } else add('Feeding command checks','Unavailable','warn','Command records could not be read.');
   res.json({checks,checkedAt:new Date().toISOString()});
 });
