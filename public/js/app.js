@@ -183,6 +183,17 @@
     const pirLabels={no_motion:'No motion',delayed_motion:'Delayed motion',motion_started:'Motion detected',motion_ended:'Motion ended'};
     const pirBadge=(kind,hog)=>`<span class="status-badge ${kind==='no_motion'?'bad':kind==='delayed_motion'?'warn':kind==='motion_started'?'good':'neutral'}"><i></i>${escapeHtml(hog && ['motion_started','delayed_motion'].includes(kind)?`Hog ${hog} is possibly eating`:pirLabels[kind]||'Awaiting PIR data')}</span>`;
     const pirDuration=ms=>Number.isFinite(Number(ms))&&Number(ms)>=0?`${Math.floor(Number(ms)/60000)}m ${Math.floor((Number(ms)%60000)/1000)}s`:'—';
+    const pirDetails=e=>{
+      const hog=[1,2,3].includes(Number(e.hog))?`Hog ${Number(e.hog)}`:'The hog';
+      const duration=e.durationMs!=null&&e.durationMs!==''?pirDuration(e.durationMs):'—';
+      switch(String(e.kind||'')){
+        case 'motion_started': return `${hog} is possibly eating following feed release.`;
+        case 'delayed_motion': return `Delayed movement detected for ${hog} after feed release; possible feeding activity.`;
+        case 'motion_ended': return `Feeding-area activity for ${hog} ended${duration==='—'?'':` after ${duration}`}.`;
+        case 'no_motion': return `No feeding-area movement detected for ${hog} after feed release.`;
+        default: return e.description||'—';
+      }
+    };
     const pirCards=[1,2,3].map(i=>{
       const s=pirStatuses['hog'+i]||{};
       const kind=String(s.kind||'');
@@ -201,7 +212,7 @@
       return `<tr><td><strong>Hog ${escapeHtml(e.hog??'—')}</strong></td><td>${pirBadge(kind)}</td>
       <td>${escapeHtml(e.timestamp?fmtDate(e.timestamp):'No timestamp')}</td>
       <td>${escapeHtml(kind==='motion_ended'?pirDuration(e.durationMs):'—')}</td>
-      <td>${escapeHtml(e.description||'—')}</td></tr>`;
+      <td>${escapeHtml(pirDetails(e))}</td></tr>`;
     }).join('');
     const pirTable=!pirAvailable?'<div class="rbad-empty">Monitoring Unavailable. Check the server and try Refresh.</div>':
       !pirEvents.length?'<div class="rbad-empty">No PIR events recorded yet. Records appear after a successful feed release and sensor activity.</div>':
@@ -255,7 +266,7 @@
       
     </section>
     <section class="panel mt-20"><div class="panel-heading"><div><h2>Rule-Based Anomaly Event History</h2></div><a href="/mobile-app.html" class="btn btn-light">View all alerts →</a></div>${eventList}</section></div>`;
-    if(pirAvailable)evidenceButton(body.querySelector('.pir-table-heading'),'PIR Activity Records',['Hog','Activity','Time','Duration','Details'],pirEvents.map(e=>[e.hog,pirLabels[e.kind]||e.kind,fmtDate(e.timestamp),e.kind==='motion_ended'?pirDuration(e.durationMs):'—',e.description]),'PIR activity indicates possible feeding-area movement, not confirmed consumption.');
+    if(pirAvailable)evidenceButton(body.querySelector('.pir-table-heading'),'PIR Activity Records',['Hog','Activity','Time','Duration','Details'],pirEvents.map(e=>[e.hog,pirLabels[e.kind]||e.kind,fmtDate(e.timestamp),e.kind==='motion_ended'?pirDuration(e.durationMs):'—',pirDetails(e)]),'PIR activity indicates possible feeding-area movement, not confirmed consumption.');
     if(pirAvailable)mountHistoryCleanup(body.querySelector('.pir-table-heading'),body.querySelectorAll('.pir-activity-table tbody tr'),pirEvents,'pir','PIR activity records');
     paginateTable(body.querySelector('.pir-activity-table'),10,'pir');
     if(alertsAvailable){const list=body.querySelector('.rbad-event-list');if(list)mountHistoryCleanup(list.parentElement,list.querySelectorAll('.rbad-event'),sortedEvents.slice(0,12),'alerts','alerts and notifications (including anomalies)');}
