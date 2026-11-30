@@ -1415,16 +1415,54 @@ function accountFeedingBlocker(uid, schedules, commands, now=Date.now()) {
     return !c.createdBy || c.createdBy==='system-scheduler';
   });
 }
+// Session-bound, server-side administrator deletion authorization (Vercel-safe).
+const adminLockCrypto = require('crypto');
+function adminUnlockRef(req) {
+  const key=adminLockCrypto.createHash('sha256').update(readCookie(req,'enriquez_session')).digest('hex');
+  return db.ref('adminDeletionUnlocks').child(req.user.uid).child(key);
+}
+app.post('/api/admin/deletion-lock', ...protectedApi, adminOnly, async(req,res)=>{
+  try {
+    const ref=adminUnlockRef(req);
+    if(req.body?.unlock!==true){await ref.remove();return res.json({ok:true});}
+    const user=await admin.auth().getUser(req.user.uid);
+    const key=process.env.FIREBASE_WEB_API_KEY;
+    if(!key)return res.status(503).json({error:'Firebase Web API key is not configured.'});
+    if(!user.email || typeof req.body.password!=='string' || !req.body.password)return res.status(400).json({error:'Enter your current password.'});
+    const r=await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(key)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:user.email,password:req.body.password,returnSecureToken:true})});
+    const data=await r.json();
+    if(!r.ok || data.localId!==req.user.uid || !data.idToken)return res.status(403).json({error:'Password verification failed.'});
+    const token=adminLockCrypto.randomBytes(32).toString('hex');
+    await ref.set({hash:adminLockCrypto.createHash('sha256').update(token).digest('hex'),expires:Date.now()+300000});
+    res.set('Cache-Control','no-store');res.json({token});
+  }catch(e){res.status(500).json({error:'Could not change administrator protection.'});}
+});
+async function adminDeletionAllowed(req){
+  const token=req.headers['x-admin-deletion-token'];
+  if(typeof token!=='string'||! /^[a-f0-9]{64}$/.test(token))return false;
+  const grant=(await adminUnlockRef(req).get()).val();
+  return !!grant && grant.expires>Date.now() && grant.hash===adminLockCrypto.createHash('sha256').update(token).digest('hex');
+}
 // Account deletion: never revoke or replay a feeding command stored on the controller.
 app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) => {
   const uid=req.params.uid;
   if (!/^[^.#$\[\]/\x00-\x1f\x7f]{1,128}$/.test(uid)) return res.status(400).json({error:'Invalid account.'});
   if(uid===req.user.uid) return res.status(403).json({error:'Your Admin account is protected.'});
+  let deletionMutex=null, mutexId=null;
   try {
     const auth=admin.auth();
     const roleRef=db.ref('userRoles').child(uid);
     const stored=(await roleRef.get()).val();
-    if(['Admin','Farm Owner/Admin'].includes(stored)) return res.status(403).json({error:'Existing Admin accounts are protected.'});
+    const deletingAdmin=['Admin','Farm Owner/Admin'].includes(stored);
+    if(deletingAdmin){
+      if(!await adminDeletionAllowed(req))return res.status(403).json({error:'Unlock Admin Protection first.'});
+      deletionMutex=db.ref('adminDeletionMutex');mutexId=adminLockCrypto.randomBytes(16).toString('hex');
+      const lock=await deletionMutex.transaction(old=>old && old.expires>Date.now()?undefined:{id:mutexId,expires:Date.now()+300000});
+      if(!lock.committed){mutexId=null;return res.status(409).json({error:'Another administrator deletion is in progress.'});}
+      const actor=await auth.getUser(req.user.uid);
+      const actorRole=(await db.ref('userRoles').child(req.user.uid).get()).val();
+      if(actor.disabled || !['Admin','Farm Owner/Admin'].includes(actorRole))return res.status(403).json({error:'An active administrator must remain.'});
+    }
     const user=await auth.getUser(uid);
     const schedules=(await read('schedules'))||{};
     const owned=Object.entries(schedules).filter(([,x])=>x?.createdBy===uid);
@@ -1435,7 +1473,7 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
     await auth.updateUser(uid,{disabled:true});
     await auth.revokeRefreshTokens(uid);
     const latestRole=(await roleRef.get()).val();
-    if(['Admin','Farm Owner/Admin'].includes(latestRole)) {
+    if(['Admin','Farm Owner/Admin'].includes(latestRole) && (!deletingAdmin || !await adminDeletionAllowed(req))) {
       if(!user.disabled) await auth.updateUser(uid,{disabled:false});
       return res.status(403).json({error:'Existing Admin accounts are protected.'});
     }
@@ -1451,6 +1489,7 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
       else updates[`${paths.schedules}/${id}`]=null;
     }
     updates[`notificationDevices/${uid}`]=null;
+    updates[`adminDeletionUnlocks/${uid}`]=null;
     updates[`userRoles/${uid}`]=null;
     await db.ref().update(updates);
     await auth.deleteUser(uid);
@@ -1460,7 +1499,7 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
     console.error('[DELETE USER]',e.code||e.message);
     if(e.code==='auth/user-not-found') return res.status(404).json({error:'Account no longer exists. Refresh the account list.'});
     return res.status(500).json({error:'Could not complete account deletion. Refresh the account list and retry; access may already be disabled.'});
-  }
+  } finally {if(deletionMutex && mutexId)try{await deletionMutex.transaction(old=>old?.id===mutexId?null:undefined);}catch(e){console.error('[ADMIN LOCK]',e.code);}}
 });
 app.get('/api/account/email-verification', ...protectedApi, async (req,res) => {
   try { const user=await admin.auth().getUser(req.user.uid); res.set('Cache-Control','no-store'); res.json({verified:user.emailVerified}); }

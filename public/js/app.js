@@ -1011,7 +1011,7 @@ const rows = (d.hogs || []).map(h => {
     const status = data.deviceStatus || {};
     if(!document.getElementById("system-diag-css")){const link=document.createElement("link");link.id="system-diag-css";link.rel="stylesheet";link.href="/css/system-diagnostics.css?v=4";document.head.appendChild(link);}
     body.innerHTML = `
-      <section class="panel mt-20 admin-controller-modern"><div class="panel-heading"><div><h2>Controller Details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device identifier',val(status,['deviceId','id','name'])],['Signal strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware version',val(status,['firmwareVersion','firmware'])],['Backup battery (V)',status.batteryVoltage],['Backup power active',status.backupPowerActive],['Pending offline events',status.pendingEvents],['Last successful sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div><span>${k}</span><strong>${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
+      <section class="panel mt-20 admin-controller-modern"><div class="panel-heading"><div><h2>Controller Details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device Identifier',val(status,['deviceId','id','name'])],['Signal Strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware Version',val(status,['firmwareVersion','firmware'])],['Backup Battery (V)',status.batteryVoltage],['Backup Power Active',status.backupPowerActive],['Pending Offline Events',status.pendingEvents],['Last Successful Sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div style="align-items:flex-start;text-align:left;min-width:0"><span style="text-align:left">${k}</span><strong style="text-align:left;align-self:flex-start;max-width:100%;overflow-wrap:anywhere;font-weight:700">${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
       <div class="content-grid">
         <section class="panel panel-wide" id="admin-shared-activity-slot">Loading shared activity…</section>
         <section class="panel admin-diagnostics-modern"><div class="panel-heading"><div><h2>System Testing</h2><p>Technical performance evaluation and CSV evidence for the capstone.</p></div></div>
@@ -1120,11 +1120,22 @@ const rows = (d.hogs || []).map(h => {
     if (role === 'Admin' && page === 'device-settings') {
       const panel = document.createElement('section');
       panel.className = 'panel mt-20';
-      panel.innerHTML = `<div class="panel-heading"><div><h2>User Management</h2><p>Assign registered accounts to farm roles. Administrator access only.</p></div><button class="btn btn-light" id="users-refresh">Refresh Accounts</button></div><p class="form-note">Assign roles after verifying account ownership. Existing Admin accounts are protected.</p><p id="users-feedback" role="status" aria-live="polite"></p><div id="users-list" class="form-stack"></div><button class="btn btn-light" id="users-next" hidden>Next Accounts</button>`;
+      panel.innerHTML = `<div class="panel-heading"><div><h2>User Management</h2><p>Assign registered accounts to farm roles. Administrator access only.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-light" id="admin-protection" type="button" aria-pressed="false">🔒 Admin Protection: Locked</button><button class="btn btn-light" id="users-refresh">Refresh Accounts</button></div></div><p class="form-note">Assign roles after verifying account ownership. Unlock protection to delete other Admin accounts. Your own account remains protected.</p><p id="users-feedback" role="status" aria-live="polite"></p><div id="users-list" class="form-stack"></div><button class="btn btn-light" id="users-next" hidden>Next Accounts</button>`;
       body.querySelector('.content-grid').after(panel);
       panel.classList.add('user-management-panel');
       const list = panel.querySelector('#users-list'), feedback = panel.querySelector('#users-feedback'), next = panel.querySelector('#users-next'), refresh = panel.querySelector('#users-refresh');
-      let token = null, busy = false;
+      let token = null, busy = false, unlockToken = '', unlockTimer;
+      const lockButton=panel.querySelector('#admin-protection');
+      function paintLock(){lockButton.textContent=unlockToken?'🔓 Admin Protection: Unlocked':'🔒 Admin Protection: Locked';lockButton.setAttribute('aria-pressed',String(!!unlockToken));list.querySelectorAll('[data-admin-delete]').forEach(b=>b.disabled=!unlockToken);}
+      lockButton.onclick=async()=>{
+        if(busy)return;
+        if(unlockToken){unlockToken='';clearTimeout(unlockTimer);paintLock();try{await api('/api/admin/deletion-lock',{method:'POST',body:JSON.stringify({unlock:false})});}catch(e){feedback.textContent=e.message;}return;}
+        const dialog=document.createElement('dialog');dialog.className='account-password-dialog';
+        dialog.innerHTML='<form class="account-password-form"><h3>Unlock Admin Protection</h3><p>Verify your password to allow deletion of other administrators for five minutes.</p><label>Current Password<input type="password" autocomplete="current-password" required></label><p role="status"></p><div class="account-dialog-actions"><button type="button" class="btn btn-light">Cancel</button><button type="submit" class="btn btn-primary">Unlock</button></div></form>';
+        document.body.append(dialog);const form=dialog.querySelector('form'), input=form.querySelector('input'), submit=form.querySelector('[type=submit]');
+        form.querySelector('[type=button]').onclick=()=>dialog.close();dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+        form.onsubmit=async(e)=>{e.preventDefault();submit.disabled=true;try{const result=await api('/api/admin/deletion-lock',{method:'POST',body:JSON.stringify({unlock:true,password:input.value})});if(!dialog.open)return;unlockToken=result.token;paintLock();clearTimeout(unlockTimer);unlockTimer=setTimeout(()=>{unlockToken='';paintLock();},300000);dialog.close();}catch(e){form.querySelector('[role=status]').textContent=e.message;}finally{input.value='';submit.disabled=false;}};dialog.showModal();input.focus();
+      };
       async function loadUsers(pageToken) {
         if (busy) return;
         busy = true; refresh.disabled = next.disabled = true; feedback.textContent = 'Loading accounts…';
@@ -1153,8 +1164,8 @@ const rows = (d.hogs || []).map(h => {
               } finally {select.value=account.role; save.disabled=select.disabled=account.role==='Admin'; if(account.role==='Admin'){save.textContent='Protected Admin';remove.disabled=true;} busy=false; refresh.disabled=next.disabled=false;}
 
             };
-            const remove=document.createElement('button'); remove.className='btn btn-danger-outline'; remove.textContent='Delete account'; remove.disabled=account.uid===currentUser.uid||account.role==='Admin';
-            remove.onclick=async()=>{if(busy)return; busy=true; try {const done=await adminActionDialog({title:'Delete account permanently',detail:identity.textContent+' — remove sign-in access, role, registered notification devices and active schedules. Historical records remain. Check for feeding in progress first.',action:'Delete account',pending:'Removing account…',run:async()=>{const result=await api('/api/admin/users/'+encodeURIComponent(account.uid),{method:'DELETE'});return result.message;}}); if(done)row.remove();}finally{busy=false;}};
+            const remove=document.createElement('button'); remove.className='btn btn-danger-outline'; remove.textContent='Delete Account'; if(account.role==='Admin' && account.uid!==currentUser.uid)remove.dataset.adminDelete='true'; remove.disabled=account.uid===currentUser.uid||(account.role==='Admin'&&!unlockToken);
+            remove.onclick=async()=>{if(busy)return; busy=true; try {const done=await adminActionDialog({title:'Delete account permanently',detail:identity.textContent+' — remove sign-in access, role, registered notification devices and active schedules. Historical records remain. Check for feeding in progress first.',action:'Delete account',pending:'Removing account…',run:async()=>{const result=await api('/api/admin/users/'+encodeURIComponent(account.uid),{method:'DELETE',headers:unlockToken?{'X-Admin-Deletion-Token':unlockToken}:{}});return result.message;}}); if(done)row.remove();}finally{busy=false;}};
             row.append(identity,select,save,remove); list.append(row);
           }
           feedback.textContent = data.users.length ? 'Showing '+data.users.length+' accounts.' : 'No accounts found.';
