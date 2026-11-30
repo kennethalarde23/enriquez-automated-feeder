@@ -520,13 +520,19 @@ app.post('/api/admin/history-cleanup', ...protectedApi, adminOnly, async (req,re
       // Retain command IDs and results for replay prevention and late device acknowledgements.
       const root=db.ref(paths.commands), values=(await root.get()).val()||{};
       const selected=new Set(all?Object.keys(values):items.filter(x=>x?.source==='executions'&&typeof x.id==='string').map(x=>x.id));
+      // One atomic transaction avoids partial cleanup on serverless request timeout.
       let count=0;
-      for(const id of Object.keys(values)) {
-        if(!selected.has(id)||!canHideExecution(values[id])) continue;
-        const tx=await root.child(id).transaction(c=>canHideExecution(c)?{...c,historyHidden:true}:undefined,undefined,false);
-        if(tx.committed) count++;
-      }
-      return res.json({deleted:count});
+      const tx=await root.transaction(current=>{
+        count=0;
+        if(!current)return undefined;
+        for(const id of Object.keys(current)) {
+          if(!selected.has(id)||!canHideExecution(current[id]))continue;
+          current[id]={...current[id],historyHidden:true};count++;
+        }
+        return count?current:undefined;
+      },undefined,false);
+      res.set('Cache-Control','no-store');
+      return res.json({deleted:tx.committed?count:0});
     }
     const roots=allowed[kind];
     const snapshots=await Promise.all(roots.map(path=>db.ref(path).get()));
@@ -1214,6 +1220,7 @@ app.post('/api/device/feeding-progress', requireFirebase, async (req,res)=>{
   } catch(e){res.status(500).json({error:e.message});}
 });
 app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
+  res.set('Cache-Control','no-store');
   try {
     const [commands, states] = await Promise.all([recoverStaleRtcClaims(),db.ref('feedingStatus').get()]);
     const commandRows=Object.entries(commands).filter(([,c])=>c?.type==='feeding_assignment')

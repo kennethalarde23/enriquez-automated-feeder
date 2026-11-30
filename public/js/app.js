@@ -110,6 +110,7 @@
   }
   // Historical cleanup controls; selection survives pagination and pauses automatic refresh.
   let historyCleanupBusy=false;
+  let historyRevision=0;
   function confirmHistoryDeletion(every,count,label){
     return new Promise(resolve=>{
       const dialog=document.createElement('dialog');
@@ -161,8 +162,8 @@
     function draw(){const n=checks.filter(x=>x.c.checked).length;selected.textContent='Delete selected ('+n+')';selected.disabled=!n||historyCleanupBusy;select.checked=!!checks.length&&n===checks.length;select.indeterminate=n>0&&n<checks.length;all.disabled=historyCleanupBusy;}
     select.onchange=()=>{checks.forEach(x=>x.c.checked=select.checked);draw();};
     async function remove(every){if(historyCleanupBusy)return;const items=checks.filter(x=>x.c.checked).map(({r})=>({id:String(r.storageKey),source:kind==='alerts'||kind==='anomalies'?r.source:kind}));if(!every&&!items.length)return;
-      historyCleanupBusy=true;draw();try{if(!await confirmHistoryDeletion(every,items.length,label))return;
-      const result=await api('/api/admin/history-cleanup',{method:'POST',body:JSON.stringify({kind,all:every,items,confirm:'DELETE'})});checks.forEach(x=>x.c.checked=false);message(result.deleted+' records '+(kind==='executions'?'removed from history.':'deleted.'),'success');if(kind==='executions'){historyCleanupBusy=false;await refreshFeedingProgress();}else await loadPage();}catch(err){message(err.message,'error');}finally{historyCleanupBusy=false;draw();}}
+      historyCleanupBusy=true;historyRevision++;draw();try{if(!await confirmHistoryDeletion(every,items.length,label))return;
+      const result=await api('/api/admin/history-cleanup',{method:'POST',body:JSON.stringify({kind,all:every,items,confirm:'DELETE'})});checks.forEach(x=>x.c.checked=false);message(result.deleted+' records '+(kind==='executions'?'removed from history.':'deleted.'),'success');if(kind==='executions'){historyRevision++;}else await loadPage();}catch(err){message(err.message,'error');}finally{historyCleanupBusy=false;draw();if(kind==='executions')refreshFeedingProgress();}}
     selected.onclick=()=>remove(false);all.onclick=()=>remove(true);bar.append(caption,selected,all);container.prepend(bar);draw();
   }
   async function renderAnomaly() {
@@ -800,8 +801,10 @@ const rows = (d.hogs || []).map(h => {
   async function refreshFeedingProgress() {
     if(document.hidden || document.querySelector('dialog[open], .permission-overlay') || page!=='schedules' || liveRefreshInFlight || historyCleanupBusy || document.querySelector('#execution-history-table .history-cleanup-check:checked'))return;
     liveRefreshInFlight=true;
+    const revision=historyRevision, version=routeVersion;
     try {
-      const d=await api('/api/feeding-live');
+      const d=await api('/api/feeding-live',{cache:'no-store'});
+      if(revision!==historyRevision || version!==routeVersion || page!=='schedules' || historyCleanupBusy)return;
       const panel=document.getElementById('live-feeding-panel');
       if(panel && !document.querySelector('dialog[open], .permission-overlay') && !historyCleanupBusy && !panel.querySelector('.history-cleanup-check:checked')){
         panel.innerHTML=progressPanel(d);
@@ -830,7 +833,7 @@ const rows = (d.hogs || []).map(h => {
           feedingToast('Feeding failed: '+detail);
         }
       }
-    }catch(e){const panel=document.getElementById('live-feeding-panel');if(panel)panel.textContent='Could not load live feeding progress: '+e.message;}
+    }catch(e){/* Keep last confirmed progress on transient errors. */}
     finally {liveRefreshInFlight=false;}
   }
   setInterval(refreshFeedingProgress,3000);
@@ -1456,5 +1459,5 @@ const rows = (d.hogs || []).map(h => {
   window.addEventListener('online', refreshConnectivity);
   window.addEventListener('offline', () => paintConnectivity('unknown'));
   loadPage();
-  setInterval(autoRefreshPage,10000);
+  // General automatic refresh disabled to preserve user interactions.
 })();
