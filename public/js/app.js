@@ -382,7 +382,7 @@
     const d = await api('/api/summary');
     if (version !== routeVersion) return;
     const stock=d.feedStock.percentage===null?'—':`${d.feedStock.percentage}%`;
-    const stockSub=d.feedStock.raw===null?'No feed-stock reading received':d.feedStock.low?'Below the configured low-feed threshold':'Latest sensor reading';
+    const stockSub=d.feedStock.raw===null?'No feed-stock reading received':d.feedStock.critical?'Critical: refill required before scheduling':d.feedStock.low?'Low feed: please refill':'Latest sensor reading (maximum 60%)';
     const online=d.device.online?'Online':'Offline';
     body.innerHTML=`<div class="metric-grid">${metric('Feed stock level',stock,stockSub,'◉',d.feedStock.low?'warn':'')}${metric('Feed dispensed today',kg(d.feedDispensedTodayKg),'Sum of records dated today','↗')}${metric('Feeding records',d.recordsCount,'Records currently stored','▤')}${metric('Feeder connectivity',statusBadge(online),d.device.lastSeen?`Last seen ${fmtDate(d.device.lastSeen)}`:'No last-seen timestamp received','⌁',d.device.online?'good':'warn')}</div><div class="content-grid"><section class="panel panel-wide"><div class="panel-heading"><div><h2>Recent feed dispensing</h2><p>Data recorded by the IoT feeding system</p></div></div>${dispensingChart(d.recentRecords)}</section><section class="panel"><div class="panel-heading"><div><h2>Device overview</h2><p>Most recent device status</p></div></div><div class="device-overview"><div class="device-symbol">⌁</div><div><strong>ESP32 feeder</strong><p>${d.device.online?'Connection detected — feeder online':'No recent connection detected'}</p></div>${statusBadge(d.device.online?'Online':'Offline')}</div><div class="detail-list"><div><span>Schedules stored (farm-wide)</span><strong>${d.schedulesCount}</strong></div>${isWorkerDashboard ? '' : `<div><span>Rule-based events</span><strong>${d.anomalyCount}</strong></div>`}<div><span>Tray readings</span><strong>${d.trays.length}</strong></div></div>${isDeviceAdmin ? '<a class="btn btn-light btn-wide" href="/device-settings.html">Manage device</a>' : ''}</section></div>${isWorkerDashboard ? '' : `<section class="panel mt-20"><div class="panel-heading"><div><h2>Recent rule-based events</h2><p>Recent feeding alerts</p></div><a class="link-button" href="/mobile-app.html">View alerts →</a></div>${d.recentAnomalies.length?`<div class="event-list">${d.recentAnomalies.map(a=>`<div class="event-row"><span class="event-dot"></span><div><strong>${escapeHtml(val(a,['title','type','rule','name'])||'System event')}</strong><p>${escapeHtml(val(a,['message','description','details'])||'No event description was stored.')}</p></div><time>${fmtDate(val(a,['timestamp','createdAt','time']))}</time></div>`).join('')}</div>`:emptyState('No events recorded','Rule-based events will appear here after the device or backend writes them to the database.')}</section>`}`;
   }
@@ -741,6 +741,7 @@ const rows = (d.hogs || []).map(h => {
       const d=await api('/api/feeding-live');
       const panel=document.getElementById('live-feeding-panel');
       if(panel)panel.innerHTML=progressPanel(d);
+      if(d.latest && ['completed','failed'].includes(d.latest.status)){const list=await api('/api/schedules');if(page==='schedules'){const ids=new Set((list.schedules||[]).map(x=>String(x.id)));for(const checkbox of body.querySelectorAll('.schedule-row-check'))if(!ids.has(checkbox.value))checkbox.closest('tr')?.remove();}}
       // Establish a baseline on first load: historical failures must not trigger a new alert.
       // Notify only when a command ID/status changes while this page is being observed.
       const observed=d.active || d.latest;
@@ -1308,5 +1309,5 @@ const rows = (d.hogs || []).map(h => {
   loadPage();
   setInterval(()=>{if(page==='anomaly')loadPage();},10000);
   // Refresh dashboard/device/record views periodically without showing fake placeholder data.
-  setInterval(()=>{ if(['dashboard','device','records','alerts'].includes(page) && !document.hidden && !(page==='dashboard' && (selectedActivityIds.size || document.querySelector('.permission-overlay')))) loadPage(); },30000);
+  setInterval(()=>{ if(['dashboard','device','records','alerts'].includes(page) && !document.hidden && !(page==='dashboard' && (selectedActivityIds.size || document.querySelector('.permission-overlay')))) loadPage(); },5000);
 })();

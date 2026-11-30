@@ -429,6 +429,17 @@ function authMessage(code) {
   const messages = { EMAIL_NOT_FOUND: 'No account was found for that email.', INVALID_PASSWORD: 'The password is incorrect.', INVALID_LOGIN_CREDENTIALS: 'The email or password is incorrect.', EMAIL_EXISTS: 'An account already exists for that email.', WEAK_PASSWORD: 'Choose a stronger password with at least 6 characters.', INVALID_EMAIL: 'Enter a valid email address.', TOO_MANY_ATTEMPTS_TRY_LATER: 'Too many attempts. Please try again later.' };
   return messages[code] || 'Authentication failed. Check your details and Firebase Authentication settings.';
 }
+// Stock percentage uses the existing calibrated capacity denominator.
+function stockBand(p) { return p <= 10 ? 'CRITICAL' : p <= 20 ? 'LOW' : 'NORMAL'; }
+function stockPercentOf(stock) {
+  const p=pick(stock,['percentage','percent','levelPercent','level_percentage']);
+  return p===null || !Number.isFinite(Number(p)) || Number(p)<0 ? null : Math.min(60,Number(p));
+}
+async function stockBlockReason() {
+  const stock=await read('stock'), p=stockPercentOf(stock);
+  if(p===null || !Number.isFinite(Date.parse(stock?.updatedAt||'')) || Date.now()-Date.parse(stock.updatedAt)>60000) return 'Feed stock reading unavailable or stale. Connect the feeder and wait for a fresh reading.';
+  return p<=10?'Critical feed stock (10% or below). Refill before scheduling.':null;
+}
 // ESP32 main-container feed stock readings (calibrated kilograms only).
 app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
   if (!deviceAuthorized(req, res)) return;
@@ -446,19 +457,22 @@ app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
         capacityKg <= 0 || capacityKg > 1000 || weightKg < 0 || weightKg > capacityKg * 1.2) {
       return res.status(400).json({ error: 'Invalid calibrated stock weight or capacity.' });
     }
-    const percentage = Number(Math.min(100, (weightKg / capacityKg) * 100).toFixed(1));
-    const threshold = Number(process.env.LOW_FEED_THRESHOLD_PERCENT);
-    const lowThreshold = Number.isFinite(threshold) && threshold >= 0 && threshold <= 100 ? threshold : 20;
-    const stock = {
-      deviceId,
-      weightKg: Number(weightKg.toFixed(3)),
-      capacityKg: Number(capacityKg.toFixed(3)),
-      percentage,
-      status: percentage <= lowThreshold ? 'LOW' : 'NORMAL',
-      source: 'ESP32_HX711',
-      updatedAt: new Date().toISOString()
-    };
-    await db.ref(paths.stock).set(stock);
+    const percentage = Number(Math.min(60, (weightKg / capacityKg) * 100).toFixed(1));
+    const band=stockBand(percentage), timestamp=new Date().toISOString();
+    const notificationKey=db.ref(paths.notifications).push().key;
+    const stock = {deviceId,weightKg:Number(weightKg.toFixed(3)),capacityKg:Number(capacityKg.toFixed(3)),percentage,status:band,source:'ESP32_HX711',updatedAt:timestamp};
+    const tx=await db.ref(paths.stock).transaction(old=>{
+      const previous=stockPercentOf(old);
+      const changed=previous===null || stockBand(previous)!==band;
+      return {...stock,alertKey:changed && band!=='NORMAL'?notificationKey:(band==='NORMAL'?null:old?.alertKey||notificationKey)};
+    },undefined,false);
+    const saved=tx.snapshot.val();
+    if(saved?.alertKey && band!=='NORMAL') {
+      const key=saved.alertKey;
+      const item={title:band==='CRITICAL'?'Critical feed stock':'Low feed stock warning',message:`Feed stock is ${percentage}%. ${band==='CRITICAL'?'Refill required before scheduling.':'Please refill the main container.'}`,type:band==='CRITICAL'?'alert':'warning',timestamp,source:'esp32'};
+      const notice=await db.ref(`${paths.notifications}/${key}`).transaction(old=>old===null?item:undefined,undefined,false);
+      if(notice.committed) await dispatchHostedPush('notification:'+key,item.title,item.message,item.type);
+    }
     return res.json({ ok: true, feedStock: stock });
   } catch (err) {
     console.error('[FEED STOCK ERROR]', err);
@@ -474,13 +488,13 @@ app.get('/api/summary', ...protectedApi, async (req, res) => {
     const records = objectValues(recordsRaw);
     const anomalies = objectValues(anomaliesRaw);
     const stockObj = stockRaw && typeof stockRaw === 'object' ? stockRaw : { level: stockRaw };
-    const stockPercent = numeric(pick(stockObj, ['percentage', 'percent', 'levelPercent', 'level_percentage']));
+    const stockPercent = stockPercentOf(stockObj);
     const device = liveDeviceStatus(deviceRaw);
     const today = new Date().toISOString().slice(0, 10);
     const todayRecords = records.filter(r => String(pick(r, ['timestamp', 'createdAt', 'date', 'time']) || '').slice(0, 10) === today);
     const feedToday = todayRecords.reduce((sum, r) => sum + (r.estimated===true ? 0 : (numeric(pick(r, ['dispensedWeightKg', 'dispensedKg', 'amountKg', 'weightKg', 'amount', 'weight'])) || 0)), 0);
     res.set('Cache-Control', 'no-store');
-    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= (numeric(process.env.LOW_FEED_THRESHOLD_PERCENT) ?? 20) }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
+    res.json({ feedStock: { raw: stockRaw ?? null, percentage: stockPercent, low: stockPercent !== null && stockPercent <= 20, critical:stockPercent!==null && stockPercent<=10 }, device, recordsCount: records.length, schedulesCount: objectValues(schedulesRaw).length, anomalyCount: req.userRole === 'Farm Worker' ? null : anomalies.length, feedDispensedTodayKg: Number(feedToday.toFixed(3)), trays: objectValues(traysRaw), recentRecords: records.sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||''))).slice(0,8), recentAnomalies: req.userRole === 'Farm Worker' ? [] : anomalies.slice(-6).reverse() });
   } catch (err) { res.status(500).json({ error: 'Could not read dashboard data.', detail: err.message }); }
 });
 app.get('/api/feeding-records', ...protectedApi, ownerOrAdmin, async (req, res) => {
@@ -566,6 +580,7 @@ app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
 // Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
+    const stockBlock=await stockBlockReason(); if(stockBlock) return res.status(409).json({error:stockBlock});
     // Saving a future plan does not dispatch or modify an already reserved command.
     const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
     if (!['once','weekly'].includes(mode)) return res.status(400).json({error:'Choose one-time or weekly schedule.'});
@@ -621,6 +636,7 @@ app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, r
       const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed' && (!Array.isArray(c.scheduleIds) || c.scheduleIds.includes(req.params.id)));
       if(active) return res.status(409).json({error:'This schedule is already reserved on the controller. Its stored occurrence cannot be edited until resolved.'});
     }
+    if(req.body.enabled!==false){const reason=await stockBlockReason();if(reason)return res.status(409).json({error:reason});}
     const allowed = {};
     if (typeof req.body.enabled === 'boolean') allowed.enabled = req.body.enabled;
     if (req.body.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.time)) allowed.time = req.body.time;
@@ -737,6 +753,7 @@ function deviceAuthorized(req, res) {
 }
 app.post('/api/feeding-assignments', ...protectedApi, requireOwnerAdmin, async (req,res) => {
   try {
+    const stockBlock=await stockBlockReason(); if(stockBlock) return res.status(409).json({error:stockBlock});
     if (process.env.ENABLE_REMOTE_DISPENSE !== 'true')
       return res.status(403).json({error:'Remote dispensing disabled. Set ENABLE_REMOTE_DISPENSE=true only after hardware safety checks.'});
     const items = req.body?.assignments;
@@ -850,6 +867,7 @@ async function dispatchScheduledFeedings() {
     await expirePendingFeedings();
     await recoverStaleRtcClaims();
     if (!AUTO_SCHEDULE_ENABLED || process.env.ENABLE_RTC_OFFLINE === 'true') return;
+    if(await stockBlockReason()) return;
     const clock = scheduleClock();
     const clockKey = `${clock.isoDate} ${clock.time}`;
     const schedules = (await db.ref(paths.schedules).get()).val() || {};
@@ -942,6 +960,7 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
     const commands=await recoverStaleRtcClaims();
     const reserved=Object.entries(commands).find(([,c])=>c?.status==='claimed' && c.rtcAdvance===true);
     if(reserved) return res.json({serverEpoch:epoch,command:{id:reserved[0],...reserved[1]}});
+    if(await stockBlockReason()) return res.json({serverEpoch:epoch,command:null});
     if(cooldownRemaining(commands,now)) return res.json({serverEpoch:epoch,command:null});
     if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed'||(c.status==='pending'&&Date.parse(c.expiresAt)>now)))) return res.json({serverEpoch:epoch,command:null});
     const schedules=(await db.ref(paths.schedules).get()).val()||{};
@@ -998,6 +1017,7 @@ app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
         error: 'Device ID mismatch'
       });
     }
+    if(await stockBlockReason()) return res.json({command:null});
     const all = (await db.ref(paths.commands).get()).val() || {};
     const now = Date.now();
     const remainingCooldown = cooldownRemaining(all, now);
@@ -1182,6 +1202,12 @@ app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
     res.json({schedulerEnabled:AUTO_SCHEDULE_ENABLED,timeZone:SCHEDULE_TZ,latest,active,history,hogs});
   } catch(e){res.status(500).json({error:e.message});}
 });
+async function archiveFinishedSchedules(current,id) {
+    for(const sid of current.scheduleIds||[]) {
+      const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
+      if(x?.mode==='once') await sr.transaction(value => value?.mode==='once' ? {...value,archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id} : undefined,undefined,false);
+    }
+}
 app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
   if(!deviceAuthorized(req,res))return;
   try{
@@ -1190,7 +1216,7 @@ app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
     const ref=db.ref(`${paths.commands}/${id}`);
     const current=(await ref.get()).val();
     if(!current || current.type!=='feeding_assignment')return res.status(404).json({error:'Unknown command'});
-    if(current.status==='completed'||(current.status==='failed'&&current.recoveryReason!=='rtc_result_timeout'))return res.json({ok:true});
+    if(current.status==='completed'||(current.status==='failed'&&current.recoveryReason!=='rtc_result_timeout')){await archiveFinishedSchedules(current,id);return res.json({ok:true});}
     if(current.status!=='claimed'&&current.recoveryReason!=='rtc_result_timeout')return res.status(409).json({error:'Command not claimed'});
     const result=String(req.body?.result||'failed');
     if(!['completed','failed'].includes(result))return res.status(400).json({error:'Invalid result'});
@@ -1202,10 +1228,7 @@ app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
       return next;
     },undefined,false);
     if(!tx.committed||!tx.snapshot.val())return res.status(409).json({error:'Command already resolved'});
-    if(current.rtcAdvance) for(const sid of current.scheduleIds||[]) {
-      const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
-      if(x?.mode==='once') await sr.transaction(value => value?.mode==='once' ? {...value,archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id} : undefined,undefined,false);
-    }
+    await archiveFinishedSchedules(current,id);
     res.json({ok:true});
   }catch(e){res.status(500).json({error:e.message});}
 });
