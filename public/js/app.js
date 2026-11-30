@@ -168,7 +168,7 @@
   }
   async function renderAnomaly() {
     const version = routeVersion;
-    const [statusResult, alertResult, pirResult] = await Promise.allSettled([api('/api/feeding-status'), api('/api/alerts'), api('/api/pir-activity')]);
+    const [statusResult, alertResult, pirResult] = await Promise.allSettled([api('/api/feeding-status'), api('/api/alerts'), api('/api/pir-activity?history=all')]);
     if (version !== routeVersion) return;
     checkAutoRefresh(version);
     if (statusResult.status !== 'fulfilled') throw statusResult.reason;
@@ -196,7 +196,7 @@
         <div><span>Monitoring session</span><strong>${escapeHtml(s.sessionId?String(s.sessionId).slice(0,24):'Not reported')}</strong></div></div>
         <p class="rbad-freshness ${isRecent?'is-fresh':'is-stale'}">${isRecent?'● Recent PIR event (within 15 min)':'● Historical / no PIR event — live monitoring unconfirmed'}</p></article>`;
     }).join('');
-    const pirRows=pirEvents.slice(0,30).map(e=>{
+    const pirRows=pirEvents.map(e=>{
       const kind=String(e.kind||'');
       return `<tr><td><strong>Hog ${escapeHtml(e.hog??'—')}</strong></td><td>${pirBadge(kind)}</td>
       <td>${escapeHtml(e.timestamp?fmtDate(e.timestamp):'No timestamp')}</td>
@@ -240,23 +240,23 @@
         const hog=val(a,['hog','hogId','pen','hogNumber']);
         return `<article class="rbad-event"><div class="rbad-event-head"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(safeDate(eventTime(a)))}</span></div><p>${escapeHtml(description)}</p>${hog!==null?`<small>Feeding position: ${escapeHtml(hog)}</small>`:''}</article>`;
       }).join('')}</div>`;
-    body.innerHTML=`<div class="rbad-dashboard"><div class="rbad-metrics">
+    body.innerHTML=`<div class="rbad-dashboard"><div class="rbad-metrics" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))">
       <article class="rbad-kpi"><span>Fresh feeding positions</span><strong>${reporting} / 3</strong><small>Device status updated within 90 seconds</small></article>
       <article class="rbad-kpi"><span>Today's recorded anomalies</span><strong>${alertsAvailable?todayEvents.length:'—'}</strong><small>${alertsAvailable?'Based on timestamped matching alert events':'Alert API unavailable'}</small></article>
       <article class="rbad-kpi"><span>Stored device anomaly counts</span><strong>${storedCounts}</strong><small>From last stored hog status · NOT a daily total</small></article>
-      <article class="rbad-kpi"><span>Latest Anomaly Review</span><strong>Manual</strong><small>Use Refresh to retrieve updated records</small></article>
     </div>
     <section class="panel rbad-monitor-panel"><div class="panel-heading"><div><h2>Anomaly Status by Feeding Position</h2><p>Last reported measurements and abnormal conditions · live progress stays in Feeding Schedule</p></div>${reporting?statusBadge(`${reporting} fresh`):statusBadge('Awaiting fresh device data')}</div>
       <div class="rbad-position-grid">${deviceCards}</div><p class="rbad-explainer">Historical sensor readings are displayed for reference only. No recent data does not mean normal operation or absence of anomalies.</p>
     </section>
     <section class="panel rbad-monitor-panel pir-monitor-panel"><div class="panel-heading"><div><h2>PIR Motion Status by Feeding Position</h2><p>Motion sensor activity after feed release · motion does not confirm eating</p></div>${statusBadge(pirAvailable?'PIR API available':'PIR API unavailable')}</div>
       <div class="rbad-position-grid">${pirCards}</div>
-      <div class="pir-table-heading"><h3>PIR Activity Records</h3><p>Latest 30 reported events across Hog 1, Hog 2 and Hog 3</p></div>
+      <div class="pir-table-heading"><h3>PIR Activity Records</h3><p>Recorded events across Hog 1, Hog 2 and Hog 3</p></div>
       ${pirTable}
       <p class="rbad-explainer">No motion and delayed motion are saved as PIR anomaly events. Motion started/ended are activity records. Duration is approximate and depends on PIR sensor behavior. A recent event is not proof that monitoring is currently active.</p>
     </section>
     <section class="panel mt-20"><div class="panel-heading"><div><h2>Rule-Based Anomaly Event History</h2><p>Timestamped matching alerts received from the existing backend</p></div><a href="/mobile-app.html" class="btn btn-light">View all alerts →</a></div>${eventList}</section></div>`;
-    if(pirAvailable)mountHistoryCleanup(body.querySelector('.pir-table-heading'),body.querySelectorAll('.pir-activity-table tbody tr'),pirEvents.slice(0,30),'pir','PIR activity records');
+    if(pirAvailable)mountHistoryCleanup(body.querySelector('.pir-table-heading'),body.querySelectorAll('.pir-activity-table tbody tr'),pirEvents,'pir','PIR activity records');
+    paginateTable(body.querySelector('.pir-activity-table'),10,'pir');
     if(alertsAvailable){const list=body.querySelector('.rbad-event-list');if(list)mountHistoryCleanup(list.parentElement,list.querySelectorAll('.rbad-event'),sortedEvents.slice(0,12),'alerts','alerts and notifications (including anomalies)');}
   }
 
@@ -657,19 +657,21 @@
     overlay.querySelector('#cancel-clear-activity').focus();
   }
   // Client-side pagination: historical entries remain in Firebase; only visible rows change.
-  function paginateTable(table, pageSize=10) {
+  const historyPages = Object.create(null);
+  function paginateTable(table, pageSize=10, historyKey=null) {
     const tbody=table?.tBodies?.[0];
     if(!tbody) return;
     const rows=[...tbody.rows];
-    if(rows.length<=pageSize) return;
-    let page=1;
+    if(rows.length<=pageSize) {if(historyKey) historyPages[historyKey]=1;return;}
     const total=Math.ceil(rows.length/pageSize);
+    let page=historyKey?Math.min(total,historyPages[historyKey]||1):1;
     const nav=document.createElement('nav');
     nav.className='history-pagination';
     nav.setAttribute('aria-label','History pages');
-    table.closest('.table-scroll').insertAdjacentElement('afterend',nav);
+    (table.closest('.table-scroll, .pir-table-scroll')||table).insertAdjacentElement('afterend',nav);
     function draw() {
-      rows.forEach((r,i)=>{r.hidden=i<(page-1)*pageSize||i>=page*pageSize;});
+      if(historyKey) historyPages[historyKey]=page;
+      rows.forEach((r,i)=>{r.hidden=i<(page-1)*pageSize||i>=page*pageSize;r.style.display=r.hidden?'none':'';});
       nav.replaceChildren();
       const label=document.createElement('span');
       label.className='history-page-summary';
@@ -792,7 +794,7 @@ const rows = (d.hogs || []).map(h => {
   </div>`;
 }).join('');
 
-    const history=d.history.filter(c=>c.source==='schedule').slice(0,10);
+    const history=d.history.filter(c=>c.source==='schedule');
     return `<section class="panel mt-20"><div class="panel-heading"><div><h2>Live Feeding Progress</h2><p>Measured by ESP32 and HX711. Percentages do not advance without sensor updates.</p></div>${statusBadge(d.schedulerEnabled?'Scheduler enabled':'Scheduler disabled')}</div><p class="form-note">${note} · Time zone: ${escapeHtml(d.timeZone)}</p><div class="hog-progress-grid">${rows}</div><h3 class="mt-20">Scheduled Feeding Execution History</h3><div id="execution-cleanup-controls"></div><div class="table-scroll" id="execution-history-table"><table><thead><tr><th>Queued At</th><th>Hog</th><th>Target</th><th>Result</th><th>Device Note</th></tr></thead><tbody>${history.length?history.map(c=>`<tr><td>${fmtDate(c.createdAt)}</td><td>${escapeHtml((c.assignments||[]).filter(x=>x.enabled).map(x=>x.hog).join(', ')||'—')}</td><td>${escapeHtml((c.assignments||[]).filter(x=>x.enabled).map(x=>x.targetGrams+' g').join(', ')||'—')}</td><td>${statusBadge(c.status)}</td><td>${escapeHtml(c.deviceNote || (c.status==='failed' ? 'No device failure detail recorded' : '—'))}</td></tr>`).join(''):'<tr><td colspan="5">No scheduled execution yet. Saved schedules are recurring plans, not execution records.</td></tr>'}</tbody></table></div></section>`;
   }
   async function refreshFeedingProgress() {
@@ -800,13 +802,14 @@ const rows = (d.hogs || []).map(h => {
     liveRefreshInFlight=true;
     const revision=historyRevision, version=routeVersion;
     try {
-      const d=await api('/api/feeding-live',{cache:'no-store'});
+      const d=await api('/api/feeding-live?history=all',{cache:'no-store'});
       if(revision!==historyRevision || version!==routeVersion || page!=='schedules' || historyCleanupBusy)return;
       const panel=document.getElementById('live-feeding-panel');
-      if(panel && !document.querySelector('dialog[open], .permission-overlay') && !historyCleanupBusy && !panel.querySelector('.history-cleanup-check:checked')){
+      if(panel && !panel.querySelector('.history-pagination:focus-within') && !document.querySelector('dialog[open], .permission-overlay') && !historyCleanupBusy && !panel.querySelector('.history-cleanup-check:checked')){
         panel.innerHTML=progressPanel(d);
-        const rows=d.history.filter(c=>c.source==='schedule').slice(0,10).map(c=>({...c,storageKey:c.canDelete?c.id:null}));
+        const rows=d.history.filter(c=>c.source==='schedule').map(c=>({...c,storageKey:c.canDelete?c.id:null}));
         mountHistoryCleanup(panel.querySelector('#execution-cleanup-controls'),panel.querySelectorAll('#execution-history-table tbody tr'),rows,'executions','resolved scheduled executions');
+        paginateTable(panel.querySelector('#execution-history-table table'),10,'executions');
       }
       if(d.latest && ['completed','failed'].includes(d.latest.status)){const list=await api('/api/schedules');if(page==='schedules'){const ids=new Set((list.schedules||[]).map(x=>String(x.id)));for(const checkbox of body.querySelectorAll('.schedule-row-check'))if(!ids.has(checkbox.value))checkbox.closest('tr')?.remove();}}
       // Establish a baseline on first load: historical failures must not trigger a new alert.

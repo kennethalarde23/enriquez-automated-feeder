@@ -1222,7 +1222,7 @@ app.post('/api/device/feeding-progress', requireFirebase, async (req,res)=>{
     res.json({ok:true});
   } catch(e){res.status(500).json({error:e.message});}
 });
-app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
+app.get('/api/feeding-live', ...protectedApi, async (req,res)=>{
   res.set('Cache-Control','no-store');
   try {
     const [commands, states] = await Promise.all([recoverStaleRtcClaims(),db.ref('feedingStatus').get()]);
@@ -1232,7 +1232,8 @@ app.get('/api/feeding-live', ...protectedApi, async (_req,res)=>{
         expiresAt:c.expiresAt||null,status:c.status,deviceNote:c.deviceNote||'',
         assignments:c.assignments||[],historyHidden:c.historyHidden===true,canDelete:canHideExecution(c)}))
       .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
-    const history=commandRows.filter(c=>!c.historyHidden).slice(0,25);
+    const visibleHistory=commandRows.filter(c=>!c.historyHidden);
+    const history=req.query.history==='all'?visibleHistory:visibleHistory.slice(0,25);
     const now=Date.now();
     for(const c of history) if(c.status==='pending' && Date.parse(c.expiresAt)<=now)c.status='expired';
     const active=commandRows.find(c=>c.status==='claimed')||null;
@@ -1341,7 +1342,7 @@ app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
     return res.status(500).json({error:'Could not save PIR event; retry with the same eventId'});
   }
 });
-app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (_req, res) => {
+app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (req, res) => {
   console.log("PIR TEST RUNNING");
   console.log('[PIR TEST] Updated endpoint reached');
 
@@ -1359,11 +1360,10 @@ app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (_req, res) =>
         String(b.receivedAt || '').localeCompare(
           String(a.receivedAt || '')
         )
-      )
-      .slice(0, 200);
+      );
 
     return res.json({
-      events,
+      events: req.query.history==='all'?events:events.slice(0,200),
       hogs: statusSnap.val() || {},
       generatedAt: new Date().toISOString()
     });
