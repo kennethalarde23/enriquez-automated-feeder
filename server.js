@@ -607,17 +607,18 @@ app.get('/api/schedules', ...protectedApi, async (req, res) => {
 });
 // Historical one-time schedules remain archived after dispatch, not deleted.
 // Read-only endpoint: keeps existing /api/schedules behavior unchanged.
-app.get('/api/schedules/history', ...protectedApi, async (req, res) => {
+app.get('/api/schedules/history', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
     const [raw, commands] = await Promise.all([read('schedules'), read('commands')]);
-    const clock = scheduleClock();
+    const nowMs = Date.now();
     const farmHistory = ['Admin','Farm Owner'].includes(req.userRole);
     const schedules = objectValues(raw).filter(x => farmHistory || x.createdBy === req.user.uid).map(x => {
       const command = commands?.[x.commandId];
       const result = command?.status;
-      const expired = x.mode === 'once' && x.date && x.date < clock.isoDate && !command;
-      const historical = x.archived === true || expired || (x.mode === 'once' && ['completed','failed','expired'].includes(result));
-      const historyStatus = !historical ? null : result === 'completed' ? 'Completed' : result === 'failed' ? 'Failed' : result === 'expired' ? 'Expired' : x.archived ? 'Archived' : expired ? 'Expired' : null;
+      const scheduledMs = x.mode === 'once' && /^\d{4}-\d{2}-\d{2}$/.test(x.date || '') && /^\d{2}:\d{2}$/.test(x.time || '') ? Date.parse(`${x.date}T${x.time}:00+08:00`) : NaN;
+      const expired = Number.isFinite(scheduledMs) && nowMs > scheduledMs + 60000;
+      const historical = x.archived === true || expired;
+      const historyStatus = !historical ? null : result === 'completed' ? 'Completed' : result === 'failed' ? 'Failed' : result === 'expired' ? 'Expired' : x.archived ? 'Archived' : expired ? 'Expired / unverified' : null;
       return {...x, historyStatus, canDelete: x.createdBy === req.user.uid, executionStatus: result || null, executionNote: command?.deviceNote || null};
     }).sort((a,b) => String(b.archivedAt || `${b.date || ''}T${b.time || ''}` || b.createdAt).localeCompare(String(a.archivedAt || `${a.date || ''}T${a.time || ''}` || a.createdAt)));
     res.set('Cache-Control','no-store');
