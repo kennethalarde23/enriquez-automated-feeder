@@ -1383,6 +1383,12 @@ app.post('/api/account/email-verification', ...protectedApi, async (req,res) => 
   } catch(e) { console.error('[EMAIL VERIFY]',e.code); res.status(500).json({error:'Could not send verification email.'}); }
 });
 
+// Admin-only HTTP round-trip probe; no feeding operations or database writes.
+app.get('/api/admin/network-latency', ...protectedApi, requireAdmin, (req, res) => {
+  res.set('Cache-Control', 'no-store, max-age=0');
+  res.json({ok:true, probe:'admin-network-latency', nonce:String(req.query.nonce || '').slice(0,100)});
+});
+
 // Read-only diagnostics: never invoke scheduler recovery or send device commands.
 app.get('/api/admin/diagnostics', ...protectedApi, requireAdmin, async (_req, res) => {
   res.set('Cache-Control', 'no-store');

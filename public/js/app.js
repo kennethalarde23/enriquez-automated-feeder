@@ -939,14 +939,17 @@ const rows = (d.hogs || []).map(h => {
         <section class="panel"><div class="panel-heading"><div><h2>System Diagnostics</h2><p>Read-only checks of system services and feeding status.</p></div></div>
           <button type="button" class="btn btn-primary btn-wide" id="run-diagnostics">Run System Diagnostics</button>
           <p class="form-note">View service health and feeding status in a dedicated report. No device commands are sent.</p>
+          <button type="button" class="btn btn-primary btn-wide" id="run-network-test">Network Performance Test</button>
+          <p class="form-note">Measure browser-to-backend HTTP latency without the ESP32.</p>
         </section>
       </div>
 `;
     mountUserManagement();
+    body.querySelector('#run-network-test').onclick = () => openNetworkTest();
     const diagnosticButton=body.querySelector('#run-diagnostics');
     diagnosticButton.onclick=()=>{
       if(document.querySelector('.system-diag-dialog')) return;
-      if(!document.getElementById('system-diag-css')){const link=document.createElement('link');link.id='system-diag-css';link.rel='stylesheet';link.href='/css/system-diagnostics.css?v=2';document.head.appendChild(link);}
+      if(!document.getElementById('system-diag-css')){const link=document.createElement('link');link.id='system-diag-css';link.rel='stylesheet';link.href='/css/system-diagnostics.css?v=3';document.head.appendChild(link);}
       const dialog=document.createElement('dialog');
       dialog.className='system-diag-dialog';
       dialog.setAttribute('aria-labelledby','system-diag-title');
@@ -979,6 +982,53 @@ const rows = (d.hogs || []).map(h => {
       check();
     };
     await mountSharedActivity(version);
+  }
+
+  function openNetworkTest() {
+    if (!mayAccess('device-settings') || document.querySelector('.system-diag-dialog')) return;
+    if (!document.getElementById('system-diag-css')) {
+      const link=document.createElement('link'); link.id='system-diag-css'; link.rel='stylesheet'; link.href='/css/system-diagnostics.css?v=3'; document.head.appendChild(link);
+    }
+    const dialog=document.createElement('dialog'); dialog.className='system-diag-dialog network-test-dialog';
+    dialog.setAttribute('aria-labelledby','network-test-title');
+    dialog.innerHTML=`<header class="sd-header"><button type="button" class="sd-x" aria-label="Close">×</button><img src="/images/enriquez-automated-feeder-logo.png" alt="Enriquez logo"><div class="sd-brand">ENRIQUEZ AUTOMATED FEEDER</div><h2 id="network-test-title">Network Performance</h2><p>Browser-to-backend HTTP round-trip time</p></header><div class="sd-body"><p class="sd-note">No ESP32 required. Includes network, backend and authentication processing. Not motor response time or hardware packet delivery.</p><label>Number of trials <select class="nt-count"><option>10</option><option selected>30</option></select></label><p class="sd-note">Proposed criteria: at least 90% of all trials complete successfully within 2,000 ms. Timeout: 10 seconds.</p><progress class="nt-progress" max="30" value="0"></progress><p class="nt-status" role="status">Ready to test.</p><div class="nt-metrics"></div><div class="nt-table"></div></div><footer class="sd-footer"><button type="button" class="btn btn-light sd-close">Close</button><button type="button" class="btn btn-light nt-export" disabled>Export CSV</button><button type="button" class="btn btn-primary nt-run">Run Network Test</button></footer>`;
+    document.body.appendChild(dialog);
+    const q=s=>dialog.querySelector(s), run=q('.nt-run'), count=q('.nt-count'), status=q('.nt-status'), progress=q('.nt-progress'), exportBtn=q('.nt-export');
+    let controller=null, closed=false, rows=[], started='', planned=0;
+    const close=()=>dialog.close(); q('.sd-x').onclick=close; q('.sd-close').onclick=close;
+    dialog.addEventListener('close',()=>{closed=true;controller?.abort();dialog.remove();body.querySelector('#run-network-test')?.focus();},{once:true});
+    function render() {
+      const good=rows.filter(r=>r.ok), times=good.map(r=>r.ms), pass=good.filter(r=>r.ms<=2000).length;
+      const fmt=n=>Number.isFinite(n)?n.toFixed(1)+' ms':'—';
+      const latest=rows.at(-1);
+      const metrics=[['Latest',latest?(latest.ok?fmt(latest.ms):'Failed'):'—'],['Average',fmt(times.length?times.reduce((a,b)=>a+b,0)/times.length:NaN)],['Minimum',fmt(times.length?Math.min(...times):NaN)],['Maximum',fmt(times.length?Math.max(...times):NaN)],['Successful',`${good.length}/${rows.length}`],['Within limit',`${pass}/${planned}`]];
+      q('.nt-metrics').innerHTML=metrics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join('');
+      q('.nt-table').innerHTML='<table><thead><tr><th>Trial</th><th>Elapsed (ms)</th><th>Result</th></tr></thead><tbody>'+rows.map(r=>`<tr><td>${r.trial}</td><td>${r.ms.toFixed(1)}</td><td>${escapeHtml(r.result)}</td></tr>`).join('')+'</tbody></table>';
+      return pass;
+    }
+    run.onclick=async()=>{
+      if(run.disabled)return; run.disabled=count.disabled=true; exportBtn.disabled=true; rows=[]; planned=Number(count.value)===10?10:30; started=new Date().toISOString(); progress.max=planned; progress.value=0; render();
+      try {
+        for(let i=1;i<=planned&&!closed;i++) {
+          status.textContent=`Testing ${i} of ${planned}…`; controller=new AbortController(); const nonce=Date.now()+'-'+i+'-'+Math.random().toString(36).slice(2); const start=performance.now(); const timer=setTimeout(()=>controller.abort(),10000); let ok=false,result='Request failed', stop=false;
+          try {
+            const response=await fetch('/api/admin/network-latency?nonce='+encodeURIComponent(nonce),{credentials:'same-origin',cache:'no-store',signal:controller.signal,redirect:'error'});
+            if(!response.ok){result='HTTP '+response.status; stop=[401,403,404].includes(response.status);}
+            else {const data=await response.json(); ok=data.ok===true&&data.probe==='admin-network-latency'&&data.nonce===nonce; result=ok?'Success':'Invalid response';}
+          } catch(e){result=e.name==='AbortError'?'Timeout':'Connection failed';} finally{clearTimeout(timer);}
+          if(closed)return;
+          const ms=performance.now()-start; if(ok)result=ms<=2000?'Pass':'Slow'; rows.push({trial:i,ms,ok,result}); progress.value=i; render();
+          if(stop){status.textContent='Test incomplete: '+result+'. Check session, access or deployment.';return;}
+          if(i<planned)await new Promise(resolve=>setTimeout(resolve,300));
+        }
+        if(!closed){const pass=render();status.textContent=`${pass/planned>=0.9?'PASS':'FAIL'} — ${pass}/${planned} trials within 2,000 ms (${(100*pass/planned).toFixed(1)}%).`;}
+      } finally {if(!closed){run.disabled=count.disabled=false;exportBtn.disabled=!rows.length;}}
+    };
+    exportBtn.onclick=()=>{
+      const csv=['Test started (UTC),'+started,'Planned trials,'+planned,'Completed trials,'+rows.length,'Trial,Elapsed ms,HTTP success,Result',...rows.map(r=>[r.trial,r.ms.toFixed(1),r.ok,r.result].join(','))].join('\r\n');
+      const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='network-test-'+started.replace(/[:.]/g,'-')+'.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    };
+    dialog.showModal();
   }
 
   function adminActionDialog({title,detail,action,pending,run}) {
@@ -1215,6 +1265,7 @@ const rows = (d.hogs || []).map(h => {
     setMobileNav(false, false);
     if (!mayAccess(nextPage)) { showAdminOnlyDialog(false, nextPage); return; }
     if (nextPage === page && push) return;
+    document.querySelector('.network-test-dialog')?.close();
     routeVersion++;
     selectedActivityIds.clear();
     page = nextPage;
