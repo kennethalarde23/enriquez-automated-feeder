@@ -379,18 +379,27 @@
   async function renderDashboard() {
     const version = routeVersion;
     const isWorkerDashboard = role === 'Farm Worker';
-    const [d, activityData] = await Promise.all([api('/api/summary'), isWorkerDashboard ? Promise.resolve({activity: [], totalCount: 0}) : api('/api/activity')]);
+    const d = await api('/api/summary');
     if (version !== routeVersion) return;
+    const stock=d.feedStock.percentage===null?'—':`${d.feedStock.percentage}%`;
+    const stockSub=d.feedStock.raw===null?'No feed-stock reading received':d.feedStock.low?'Below the configured low-feed threshold':'Latest sensor reading';
+    const online=d.device.online?'Online':'Offline';
+    body.innerHTML=`<div class="metric-grid">${metric('Feed stock level',stock,stockSub,'◉',d.feedStock.low?'warn':'')}${metric('Feed dispensed today',kg(d.feedDispensedTodayKg),'Sum of records dated today','↗')}${metric('Feeding records',d.recordsCount,'Records currently stored','▤')}${metric('Feeder connectivity',statusBadge(online),d.device.lastSeen?`Last seen ${fmtDate(d.device.lastSeen)}`:'No last-seen timestamp received','⌁',d.device.online?'good':'warn')}</div><div class="content-grid"><section class="panel panel-wide"><div class="panel-heading"><div><h2>Recent feed dispensing</h2><p>Data recorded by the IoT feeding system</p></div></div>${dispensingChart(d.recentRecords)}</section><section class="panel"><div class="panel-heading"><div><h2>Device overview</h2><p>Most recent device status</p></div></div><div class="device-overview"><div class="device-symbol">⌁</div><div><strong>ESP32 feeder</strong><p>${d.device.online?'Connection detected — feeder online':'No recent connection detected'}</p></div>${statusBadge(d.device.online?'Online':'Offline')}</div><div class="detail-list"><div><span>Schedules stored (farm-wide)</span><strong>${d.schedulesCount}</strong></div>${isWorkerDashboard ? '' : `<div><span>Rule-based events</span><strong>${d.anomalyCount}</strong></div>`}<div><span>Tray readings</span><strong>${d.trays.length}</strong></div></div>${isDeviceAdmin ? '<a class="btn btn-light btn-wide" href="/device-settings.html">Manage device</a>' : ''}</section></div>${isWorkerDashboard ? '' : `<section class="panel mt-20"><div class="panel-heading"><div><h2>Recent rule-based events</h2><p>Recent feeding alerts</p></div><a class="link-button" href="/mobile-app.html">View alerts →</a></div>${d.recentAnomalies.length?`<div class="event-list">${d.recentAnomalies.map(a=>`<div class="event-row"><span class="event-dot"></span><div><strong>${escapeHtml(val(a,['title','type','rule','name'])||'System event')}</strong><p>${escapeHtml(val(a,['message','description','details'])||'No event description was stored.')}</p></div><time>${fmtDate(val(a,['timestamp','createdAt','time']))}</time></div>`).join('')}</div>`:emptyState('No events recorded','Rule-based events will appear here after the device or backend writes them to the database.')}</section>`}`;
+  }
+
+  async function mountSharedActivity(version) {
+    if (!isDeviceAdmin || page !== 'device-settings') return;
+    const panel = document.getElementById('admin-shared-activity-slot');
+    if (!panel) return;
+    let activityData;
+    try { activityData = await api('/api/activity'); } catch(err) { if(version === routeVersion) panel.innerHTML = emptyState('Activity unavailable', escapeHtml(err.message)); return; }
+    if (version !== routeVersion || !panel.isConnected) return;
     const sharedActivity = activityData.activity || [];
     const totalActivity = Number.isFinite(Number(activityData.totalCount)) ? Number(activityData.totalCount) : sharedActivity.length;
     const actorGroups = activityActorGroups(sharedActivity);
     currentDashboardActivity = sharedActivity;
     installSharedActorStyles();
-    const stock=d.feedStock.percentage===null?'—':`${d.feedStock.percentage}%`;
-    const stockSub=d.feedStock.raw===null?'No feed-stock reading received':d.feedStock.low?'Below the configured low-feed threshold':'Latest sensor reading';
-    const online=d.device.online?'Online':'Offline';
-    body.innerHTML=`<div class="metric-grid">${metric('Feed stock level',stock,stockSub,'◉',d.feedStock.low?'warn':'')}${metric('Feed dispensed today',kg(d.feedDispensedTodayKg),'Sum of records dated today','↗')}${metric('Feeding records',d.recordsCount,'Records currently stored','▤')}${metric('Feeder connectivity',statusBadge(online),d.device.lastSeen?`Last seen ${fmtDate(d.device.lastSeen)}`:'No last-seen timestamp received','⌁',d.device.online?'good':'warn')}</div><div class="content-grid"><section class="panel panel-wide"><div class="panel-heading"><div><h2>Recent feed dispensing</h2><p>Data recorded by the IoT feeding system</p></div></div>${dispensingChart(d.recentRecords)}</section><section class="panel"><div class="panel-heading"><div><h2>Device overview</h2><p>Most recent device status</p></div></div><div class="device-overview"><div class="device-symbol">⌁</div><div><strong>ESP32 feeder</strong><p>${d.device.online?'Connection detected — feeder online':'No recent connection detected'}</p></div>${statusBadge(d.device.online?'Online':'Offline')}</div><div class="detail-list"><div><span>Schedules stored (farm-wide)</span><strong>${d.schedulesCount}</strong></div>${isWorkerDashboard ? '' : `<div><span>Rule-based events</span><strong>${d.anomalyCount}</strong></div>`}<div><span>Tray readings</span><strong>${d.trays.length}</strong></div></div>${isDeviceAdmin ? '<a class="btn btn-light btn-wide" href="/device-settings.html">Manage device</a>' : ''}</section></div>${isWorkerDashboard ? '' : `<section class="panel mt-20"><div class="panel-heading"><div><h2>Recent rule-based events</h2><p>Recent feeding alerts</p></div><a class="link-button" href="/mobile-app.html">View alerts →</a></div>${d.recentAnomalies.length?`<div class="event-list">${d.recentAnomalies.map(a=>`<div class="event-row"><span class="event-dot"></span><div><strong>${escapeHtml(val(a,['title','type','rule','name'])||'System event')}</strong><p>${escapeHtml(val(a,['message','description','details'])||'No event description was stored.')}</p></div><time>${fmtDate(val(a,['timestamp','createdAt','time']))}</time></div>`).join('')}</div>`:emptyState('No events recorded','Rule-based events will appear here after the device or backend writes them to the database.')}</section>`}${isWorkerDashboard ? '' : `<section class="panel mt-20"><div class="panel-heading"><div><h2>Recent Shared Activity</h2><p>Recent actions by all shared users across the website</p><span class="activity-total" aria-live="polite">${totalActivity} total ${totalActivity===1?'activity':'activities'} stored · showing ${sharedActivity.length} recent · ${actorGroups.length} ${actorGroups.length===1?'user':'users'}</span></div><div class="activity-heading-actions"><div class="activity-selection-actions"><button type="button" class="btn btn-light" id="cancel-activity-selection" hidden>Cancel</button></div>${isDeviceAdmin ? `<button type="button" class="btn btn-danger-outline" id="delete-selected-activity" hidden>Delete selected (0)</button><button type="button" class="btn btn-danger-outline" id="clear-shared-activity" ${totalActivity===0?'disabled':''}>Clear all</button>` : ''}</div></div>${sharedActivityCards(actorGroups,totalActivity,sharedActivity.length)}</section>`}`;
-    if (isWorkerDashboard) return;
+    panel.outerHTML = `<section class="panel panel-wide" id="admin-shared-activity"><div class="panel-heading"><div><h2>Recent Shared Activity</h2><p>Recent actions by all shared users across the website</p><span class="activity-total" aria-live="polite">${totalActivity} total ${totalActivity===1?'activity':'activities'} stored · showing ${sharedActivity.length} recent · ${actorGroups.length} ${actorGroups.length===1?'user':'users'}</span></div><div class="activity-heading-actions"><div class="activity-selection-actions"><button type="button" class="btn btn-light" id="cancel-activity-selection" hidden>Cancel</button></div>${isDeviceAdmin ? `<button type="button" class="btn btn-danger-outline" id="delete-selected-activity" hidden>Delete selected (0)</button><button type="button" class="btn btn-danger-outline" id="clear-shared-activity" ${totalActivity===0?'disabled':''}>Clear all</button>` : ''}</div></div>${sharedActivityCards(actorGroups,totalActivity,sharedActivity.length)}</section>`;
     const clearButton = document.getElementById('clear-shared-activity');
     // Only selectable records that have a Firebase database key are actionable.
     const validActivityIds = new Set(sharedActivity.map(a => String(a.id || '')).filter(Boolean));
@@ -487,7 +496,7 @@
         busy = false;
         overlay.querySelector('#selected-activity-done').hidden = false;
         overlay.querySelector('#selected-activity-close').focus();
-        await renderDashboard().catch(() => {});
+        if (page === 'device-settings' && isDeviceAdmin) await renderDeviceSettings().catch(() => {});
       } catch(err) {
         ring.classList.remove('working');
         overlay.querySelector('#selected-activity-title').textContent = 'Deletion failed';
@@ -571,7 +580,7 @@
         overlay.querySelector('#activity-delete-close').focus();
         // Refresh the underlying dashboard without removing this confirmation popup.
         selectedActivityIds.clear();
-        await renderDashboard().catch(() => {});
+        if (page === 'device-settings' && isDeviceAdmin) await renderDeviceSettings().catch(() => {});
       } catch (err) {
         busy = false;
         const ring = overlay.querySelector('#activity-delete-ring');
@@ -641,7 +650,7 @@
     const schedules = d.schedules || [];
     body.innerHTML=`<section class="panel"><div class="panel-heading"><div><h2>My configured schedules</h2><p>Only schedules created by your signed-in account are shown here. Other users' schedules remain active on the shared feeder.</p></div><button type="button" class="btn btn-danger" id="bulk-delete-schedules" disabled>Delete selected (0)</button></div><div class="table-scroll"><table><thead><tr><th><input type="checkbox" id="select-all-schedules" aria-label="Select all schedules" title="Select all schedules" ${schedules.length?'':'disabled'}></th><th>Time</th><th>Hog pen</th><th>Target feed</th><th>Type / days</th><th>Created by</th><th>Status</th><th>Actions</th></tr></thead><tbody>${schedules.length?schedules.map(s=>`<tr><td><input type="checkbox" class="schedule-row-check" value="${escapeHtml(s.id)}" aria-label="Select schedule for Hog ${escapeHtml(val(s,['pen','hogPen','destination'])||'unknown')} at ${escapeHtml(s.time||'unknown')}"></td><td>${escapeHtml(s.mode==='weekly'&&Array.isArray(s.meals)&&s.meals.length?s.meals.map(m=>m.time).join(' / '):(s.time||'—'))}</td><td>${escapeHtml(val(s,['pen','hogPen','destination'])||'Not specified')}</td><td>${kg(val(s,['amountKg','targetKg','amount']))}</td><td>${escapeHtml(s.mode==='once'?`One-time: ${s.date||'—'}`:`Weekly: ${(s.days||[]).join(', ')||'—'}${s.meal&&s.meal!=='custom'?' · '+s.meal:''}`)}</td><td><strong>${escapeHtml(s.createdByName||s.createdByEmail||'Unknown user')}</strong><br><small>${escapeHtml(s.createdByRole||'Role not recorded')}</small></td><td>${statusBadge(s.enabled===false?'Paused':'Enabled')}</td><td><div class="row-actions"><button class="mini-btn" data-toggle="${escapeHtml(s.id)}" data-enabled="${s.enabled===false?'false':'true'}">${s.enabled===false?'Enable':'Pause'}</button><button class="mini-btn danger-text" data-delete="${escapeHtml(s.id)}">Delete</button></div></td></tr>`).join(''):`<tr><td colspan="8">No schedules created by this account yet.</td></tr>`}</tbody></table></div></section>
     <div class="mt-20"><section class="panel"><div class="panel-heading"><div><h2>Add schedule</h2><p>Enter the feeding plan to store in Firebase.</p></div></div><form id="schedule-form" class="form-stack"><label>Hog pen<select id="schedule-pen" required><option value="1">Hog Pen 1</option><option value="2">Hog Pen 2</option><option value="3">Hog Pen 3</option></select></label><label>Schedule type<select id="schedule-mode"><option value="once">One-time (remove from active list after attempt)</option><option value="weekly">Weekly recurring (7 days, morning/noon/afternoon)</option></select></label><label id="once-date-label">Feeding date<input type="date" id="schedule-date" required></label><label id="once-time-label">Feeding time<input type="time" id="schedule-time" required></label><div id="weekly-meals" style="display:none"><p class="form-note">Every day (Monday–Sunday). Choose the three feeding times below. You can change each time freely.</p><div class="content-grid"><label>Morning<input type="time" id="meal-morning" value="07:00"></label><label>Noon<input type="time" id="meal-noon" value="12:00"></label><label>Afternoon<input type="time" id="meal-afternoon" value="17:00"></label></div></div><label>Target amount (kg)<input type="number" id="schedule-amount" min="0.01" step="0.01" placeholder="Enter kg" required></label><button class="btn btn-primary btn-wide" type="submit">Save schedule →</button></form><p class="form-note">One-time schedules disappear from the active list after the feeding attempt is queued; execution results remain in history. Weekly schedules stay until paused or deleted. The server scheduler must be enabled after hardware checks.</p></section></div>
-    <p class="form-note mt-20">Recent Shared Activity is available on the <a href="/dashboard.html">Dashboard</a>. Device configuration remains restricted to Admin.</p>`;
+    <p class="form-note mt-20">Schedule actions are recorded for administrator review.</p>`;
     body.insertAdjacentHTML('beforeend','<div id="live-feeding-panel" aria-live="polite"></div>');
     refreshFeedingProgress();
     const modeEl=document.getElementById('schedule-mode'), dateEl=document.getElementById('schedule-date');
@@ -922,22 +931,12 @@ const rows = (d.hogs || []).map(h => {
       api('/api/device-config')
     ]);
     if (version !== routeVersion) return;
-    const cfg = data.config || {};
     const status = data.deviceStatus || {};
     const commands = data.commands || [];
     body.innerHTML = `
       <section class="panel mt-20"><div class="panel-heading"><div><h2>Controller details</h2><p>Latest reported hardware diagnostics</p></div></div><div class="detail-list">${[['Device identifier',val(status,['deviceId','id','name'])],['Signal strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware version',val(status,['firmwareVersion','firmware'])],['Backup battery (V)',status.batteryVoltage],['Backup power active',status.backupPowerActive],['Pending offline events',status.pendingEvents],['Last successful sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div><span>${k}</span><strong>${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
       <div class="content-grid">
-        <section class="panel"><div class="panel-heading"><div><h2>Remote configuration</h2><p>Changes are saved as desired settings for the device.</p></div>${statusBadge(cfg.updatedAt?'Configured':'Defaults')}</div>
-          <form id="device-config-form" class="form-stack">
-            <label>Device display name<input id="cfg-name" maxlength="80" value="${escapeHtml(cfg.deviceName||'Enriquez ESP32 Feeder')}" required></label>
-            <label>Device identifier<input id="cfg-id" maxlength="80" value="${escapeHtml(cfg.deviceId||'enriquez-feeder-01')}" required></label>
-            <label>Low feed alert threshold (%)<input id="cfg-threshold" type="number" min="1" max="100" value="${escapeHtml(cfg.lowFeedThresholdPercent??20)}" required></label>
-            <label>Status reporting interval (seconds)<input id="cfg-interval" type="number" min="10" max="3600" step="5" value="${escapeHtml(cfg.statusReportIntervalSeconds??60)}" required></label>
-            <button class="btn btn-primary btn-wide" type="submit">Save remote settings →</button>
-          </form>
-          <p class="form-note">Last saved: ${fmtDate(cfg.updatedAt)}${cfg.updatedByName?` by ${escapeHtml(cfg.updatedByName)} (Admin)`:''}. Settings are not confirmed as applied until firmware reports an acknowledgement.</p>
-        </section>
+        <section class="panel panel-wide" id="admin-shared-activity-slot">Loading shared activity…</section>
         <section class="panel"><div class="panel-heading"><div><h2>Remote maintenance requests</h2><p>Requests are queued for compatible firmware to process.</p></div></div>
           <div class="form-stack">
             <button class="btn btn-light" id="cmd-status">Request status refresh</button>
@@ -952,12 +951,6 @@ const rows = (d.hogs || []).map(h => {
       </section>
 `;
     mountUserManagement();
-    document.getElementById('device-config-form').onsubmit=async e=>{
-      e.preventDefault();
-      const payload={deviceName:document.getElementById('cfg-name').value.trim(),deviceId:document.getElementById('cfg-id').value.trim(),lowFeedThresholdPercent:Number(document.getElementById('cfg-threshold').value),statusReportIntervalSeconds:Number(document.getElementById('cfg-interval').value)};
-      try { await api('/api/device-config',{method:'PUT',body:JSON.stringify(payload)}); message('Remote settings saved to Firebase. The ESP32 must support deviceConfig before these settings can be applied to the physical device.','success'); await renderDeviceSettings(); }
-      catch(err){message(err.message,'error');}
-    };
     const queueCommand=async(type)=>{
       const labels={request_status:'Request status refresh',reconnect_wifi:'Request Wi-Fi reconnect',restart_device:'Request device restart'};
       const done=await adminActionDialog({title:labels[type],detail:'Queue a maintenance request. Execution requires compatible ESP32 firmware; restart only when safe.',action:'Queue request',pending:'Saving request…',run:async()=>{await api('/api/device-commands',{method:'POST',body:JSON.stringify({type})});return 'Request queued in Firebase. Device execution is not confirmed.';}});
@@ -966,6 +959,7 @@ const rows = (d.hogs || []).map(h => {
     document.getElementById('cmd-status').onclick=()=>queueCommand('request_status');
     document.getElementById('cmd-reconnect').onclick=()=>queueCommand('reconnect_wifi');
     document.getElementById('cmd-restart').onclick=()=>queueCommand('restart_device');
+    await mountSharedActivity(version);
   }
 
   function adminActionDialog({title,detail,action,pending,run}) {

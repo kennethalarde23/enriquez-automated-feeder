@@ -506,7 +506,7 @@ app.get('/api/schedules/history', ...protectedApi, async (req, res) => {
   }
 });
 
-app.get('/api/activity', ...protectedApi, ownerOrAdmin, async (_req, res) => {
+app.get('/api/activity', ...protectedApi, adminOnly, async (_req, res) => {
   try {
     const rows = objectValues(await db.ref(paths.audit).get().then(s => s.val()));
     rows.sort((a,b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
