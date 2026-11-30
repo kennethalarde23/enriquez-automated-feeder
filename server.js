@@ -252,9 +252,18 @@ app.post('/api/device/sync', requireFirebase, async (req, res) => {
           };
         }
         await db.ref().update(updates);
+        const measuredSuccess = kind === 'feeding_complete' && !estimated && event.endReason === 'target_reached';
+        if (measuredSuccess) {
+          const key = `feeding_success_${eventId}`;
+          const title = `Hog ${hog} — Feeding Completed`;
+          const message = `Target: ${(event.targetGrams/1000).toFixed(3)} kg. Measured: ${(event.amountGrams/1000).toFixed(3)} kg. Target reached.${event.dischargeWarning===true?' Release unverified; inspect tray.':''}`;
+          const notice = {title,message,type:'success',hog,eventId,sessionId:state.sessionId,timestamp:receivedAt,source:'esp32',kind:'feeding_success'};
+          const tx = await db.ref(`${paths.notifications}/${key}`).transaction(old=>old===null?notice:undefined,undefined,false);
+          if (tx.committed) await dispatchHostedPush('notification:'+key,title,message,'success');
+        }
         if (kind === 'feeding_complete' && process.env.VERCEL) {
           for (const alert of alerts) await dispatchHostedPush('anomaly:'+eventId+'_'+alert.rule, alert.title||'Feeding anomaly', alert.message||alert.description||alert.rule||'Check System Alerts.');
-          await dispatchHostedPush('feeding:'+eventId, event.endReason==='target_reached'?'Feeding completed':'Feeding stopped', `Hog ${hog}: ${event.endReason}`);
+          if (!measuredSuccess) await dispatchHostedPush('feeding:'+eventId, event.endReason==='target_reached'?'Feeding completed':'Feeding stopped', `Hog ${hog}: ${event.endReason}`);
         }
       } else {
         // Preserve original offline-sync behavior for older firmware.
@@ -574,7 +583,13 @@ app.get('/api/feeding-records', ...protectedApi, ownerOrAdmin, async (req, res) 
   } catch (err) { res.status(500).json({ error: 'Could not read feeding records.', detail: err.message }); }
 });
 app.get('/api/schedules', ...protectedApi, async (req, res) => {
-  try { res.json({ schedules: objectValues(await read('schedules')).filter(x=>!x.archived && x.createdBy === req.user.uid) }); }
+  try {
+    const commands = await read('commands') || {};
+    for (const [id,c] of Object.entries(commands)) {
+      if (c?.type==='feeding_assignment' && ['completed','failed','expired'].includes(c.status)) await archiveFinishedSchedules(c,id);
+    }
+    res.json({ schedules: objectValues(await read('schedules')).filter(x=>!x.archived && x.createdBy === req.user.uid) });
+  }
   catch (err) { res.status(500).json({ error: 'Could not read schedules.', detail: err.message }); }
 });
 // Historical one-time schedules remain archived after dispatch, not deleted.
@@ -1278,7 +1293,7 @@ app.get('/api/feeding-live', ...protectedApi, async (req,res)=>{
 async function archiveFinishedSchedules(current,id) {
     for(const sid of current.scheduleIds||[]) {
       const sr=db.ref(`${paths.schedules}/${sid}`), x=(await sr.get()).val();
-      if(x?.mode==='once') await sr.transaction(value => value?.mode==='once' ? {...value,archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id} : undefined,undefined,false);
+      if(x?.mode==='once' && !x.archived) await sr.transaction(value => value?.mode==='once' && !value.archived && (!value.commandId || value.commandId===id) ? {...value,archived:true,archivedAt:new Date().toISOString(),archiveReason:'rtc_attempt_finished',commandId:id} : undefined,undefined,false);
     }
 }
 app.post('/api/device/feeding-result',requireFirebase,async(req,res)=>{
