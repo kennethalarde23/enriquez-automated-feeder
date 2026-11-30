@@ -545,9 +545,23 @@ app.post('/api/activity/delete-selected', ...protectedApi, adminOnly, async (req
     res.status(500).json({ error: 'Could not delete selected activities.', detail: err.message });
   }
 });
+// Canonical nonempty subsets of the three feeding positions.
+function schedulePens(value) {
+  const key = String(value ?? '');
+  return /^(1|2|3|1,2|1,3|2,3|1,2,3)$/.test(key) ? key.split(',').map(Number) : [];
+}
+function groupedAssignments(items) {
+  const assignments = [1,2,3].map(hog=>({hog,enabled:false,targetGrams:0}));
+  for (const [,x] of items) {
+    const pens = schedulePens(x.pen), grams = Math.round(Number(x.amountKg)*1000);
+    if (!pens.length || !Number.isInteger(grams) || grams<100 || grams>4000 || pens.some(p=>assignments[p-1].enabled)) return null;
+    for (const hog of pens) assignments[hog-1]={hog,enabled:true,targetGrams:grams};
+  }
+  return assignments;
+}
 // Capability handshake prevents old servers from silently saving only one of three meals.
 app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
-  res.json({ groupedWeeklyMeals: true, version: 2 });
+  res.json({ groupedWeeklyMeals: true, groupedHogPens: true, version: 3 });
 });
 // Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
@@ -561,11 +575,12 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
     const meals = mode==='weekly' && Array.isArray(requestedMeals) ? requestedMeals : null;
     if (meals && (meals.length!==3 || meals.some(m=>!m || !['morning','noon','afternoon'].includes(m.meal) || !validTime(m.time)) || new Set(meals.map(m=>m.meal)).size!==3 || new Set(meals.map(m=>m.time)).size!==3)) return res.status(400).json({error:'Enter three distinct meal times for morning, noon, and afternoon.'});
     if (!meals && !validTime(time)) return res.status(400).json({ error: 'Enter a valid feeding time.' });
+    if (!schedulePens(pen).length) return res.status(400).json({error:"Select valid hog pens."});
     const amount = numeric(amountKg);
     if (amount === null || (amount < 0.1 || amount > 4)) return res.status(400).json({ error: 'Enter a positive target feed amount in kilograms.' });
     const actorName = req.user.name || req.user.displayName || (req.user.email ? req.user.email.split('@')[0] : 'User');
     const ref = db.ref(paths.schedules).push();
-    const schedule = { mode, date:mode==='once'?date:null, meal:meals?'grouped':meal, meals:meals||null, archived:false, time:meals?null:time, pen: ['1','2','3'].includes(String(pen)) ? String(pen) : '1', amountKg: amount, enabled: Boolean(enabled), days: Array.isArray(days) ? days : [], createdAt: new Date().toISOString(), createdBy: req.user.uid, createdByName: actorName, createdByEmail: req.user.email || '', createdByRole: req.userRole };
+    const schedule = { mode, date:mode==='once'?date:null, meal:meals?'grouped':meal, meals:meals||null, archived:false, time:meals?null:time, pen: String(pen), amountKg: amount, enabled: Boolean(enabled), days: Array.isArray(days) ? days : [], createdAt: new Date().toISOString(), createdBy: req.user.uid, createdByName: actorName, createdByEmail: req.user.email || '', createdByRole: req.userRole };
     // A reserved occurrence is immutable. Do not silently save a plan for that same occurrence.
     const timesOf = x => Array.isArray(x.meals) && x.meals.length ? x.meals.map(m=>m.time) : [x.time];
     const dayOf = date => ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][new Date(date+'T00:00:00Z').getUTCDay()];
@@ -588,7 +603,7 @@ app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) =
     }
     const saved = await db.ref(paths.schedules).transaction(old=>{
       const existing=old||{};
-      if(schedule.enabled && Object.values(existing).some(x=>x && x.enabled===true && !x.archived && String(x.pen)===schedule.pen && overlaps(x,schedule) && timesOf(x).some(t=>timesOf(schedule).includes(t)))) return undefined;
+      if(schedule.enabled && Object.values(existing).some(x=>x && x.enabled===true && !x.archived && schedulePens(x.pen).some(p=>schedulePens(schedule.pen).includes(p)) && overlaps(x,schedule) && timesOf(x).some(t=>timesOf(schedule).includes(t)))) return undefined;
       return {...existing,[ref.key]:schedule};
     },undefined,false);
     if(!saved.committed) return res.status(409).json({error:'A schedule already exists for this hog at the same feeding time. Choose a different time.'});
@@ -871,19 +886,9 @@ async function dispatchScheduledFeedings() {
       return;
     }
     lastScheduleClock = clockKey;
-    const assignments = [1,2,3].map(hog=>({hog,enabled:false,targetGrams:0}));
-    const scheduleIds=[];
-    for(const [id,x] of due) {
-      const pen=Number(x.pen), grams=Math.round(Number(x.amountKg)*1000);
-      if(![1,2,3].includes(pen) || !Number.isInteger(grams) || grams<100 || grams>4000) {
-        console.warn('[SCHEDULE] Invalid schedule; group blocked',id);return;
-      }
-      if(assignments[pen-1].enabled) {
-        console.warn('[SCHEDULE] Multiple due schedules for same hog; group blocked',pen);return;
-      }
-      assignments[pen-1]={hog:pen,enabled:true,targetGrams:grams};
-      scheduleIds.push(id);
-    }
+    const assignments = groupedAssignments(due);
+    if (!assignments) { console.warn('[SCHEDULE] Invalid or conflicting scheduled group'); return; }
+    const scheduleIds = due.map(([id])=>id);
     // Stable per-minute ID prevents duplicate commands after server restart.
     const commandId=`sch_group_${clock.date}_${clock.time.replace(':','')}`;
     const ref=db.ref(`${paths.commands}/${commandId}`);
@@ -961,12 +966,8 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
     }
     const due=[...groups.keys()].sort((a,b)=>a-b)[0];
     if(due===undefined) return res.json({serverEpoch:epoch,command:null});
-    const {key,items}=groups.get(due), assignments=[1,2,3].map(hog=>({hog,enabled:false,targetGrams:0}));
-    for(const [,x] of items) {
-      const pen=Number(x.pen), grams=Math.round(Number(x.amountKg)*1000);
-      if(![1,2,3].includes(pen)||!Number.isInteger(grams)||grams<100||grams>4000||assignments[pen-1].enabled) return res.status(409).json({error:'Invalid or conflicting scheduled group'});
-      assignments[pen-1]={hog:pen,enabled:true,targetGrams:grams};
-    }
+    const {key,items}=groups.get(due), assignments=groupedAssignments(items);
+    if (!assignments) return res.status(409).json({error:'Invalid or conflicting scheduled group'});
     const command={type:'feeding_assignment',source:'schedule',rtcAdvance:true,status:'claimed',claimedBy:deviceId,claimedAt:new Date().toISOString(),createdAt:new Date().toISOString(),dueEpoch:Math.floor(due/1000),expiresAt:new Date(due+60000).toISOString(),scheduleIds:items.map(([id])=>id),assignments};
     const tx=await db.ref(paths.commands).transaction(old=>{
       const existing=old||{};
