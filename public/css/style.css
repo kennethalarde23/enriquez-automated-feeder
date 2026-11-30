@@ -727,3 +727,19 @@ html[data-theme="dark"] body .detail-list>div,html[data-theme="dark"] body .pane
 html[data-theme="dark"] body .history-delete-dialog button:not(.hd-confirm){background:#222!important;color:#eee!important;border-color:#444!important}
 html[data-theme="dark"] body :focus-visible{outline:2px solid #70dba8;outline-offset:2px}
 html[data-theme="dark"]{scrollbar-color:#555 #111}
+
+/* Settings information guides: scoped to preserve other dialogs. */
+#system-info-dialog{width:min(92vw,590px);max-height:85vh;overflow-y:auto;background:#fff;color:#172b24;}
+#system-info-dialog .info-dialog-head{position:relative;display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;padding:0 32px 16px;}
+#system-info-dialog .guide-logo{width:56px;height:56px;object-fit:contain;}
+#system-info-dialog .info-dialog-close{position:absolute;right:0;top:0;}
+#system-info-dialog .info-dialog-body{padding-top:12px;line-height:1.7;}
+#system-info-dialog .guide-section{margin:0 0 16px;}
+#system-info-dialog .guide-section h3{margin:0 0 5px;font-size:.95rem;color:#126b49;}
+#system-info-dialog .guide-section p{display:block!important;visibility:visible!important;opacity:1!important;margin:0;color:#24352e!important;font-size:.88rem;line-height:1.7;}
+html[data-theme="dark"] #system-info-dialog{background:#141414!important;color:#f2f2f2!important;border-color:#404040!important;}
+html[data-theme="dark"] #system-info-dialog .info-dialog-head{border-color:#404040;}
+html[data-theme="dark"] #system-info-dialog .info-dialog-head h2{color:#f2f2f2!important;}
+html[data-theme="dark"] #system-info-dialog .guide-section h3{color:#8ce5b4!important;}
+html[data-theme="dark"] #system-info-dialog .guide-section p{color:#e5e5e5!important;}
+html[data-theme="dark"] #system-info-dialog .info-dialog-close{background:#292929!important;color:#f2f2f2!important;}
