@@ -9,7 +9,9 @@ const app = express();
 const PORT = Number(process.env.PORT || 3000);
 app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: '100kb' }));
+const standardJson = express.json({ limit: '100kb' });
+const backupJson = express.json({ limit: '3mb' });
+app.use((req,res,next)=>(req.method==='POST' && ['/api/history-backup/preview','/api/history-backup/restore'].includes(req.path) ? backupJson : standardJson)(req,res,next));
 app.use(morgan('dev'));
 app.use('/api/device', (_req,res,next)=>{res.set('Cache-Control','no-store');next();});
 let firebaseReady = false;
@@ -1694,6 +1696,7 @@ app.get('/api/admin/diagnostics', ...protectedApi, requireAdmin, async (_req, re
   res.json({checks,checkedAt:new Date().toISOString()});
 });
 
+require('./historical-backup').install(app,{db:()=>db,paths,protectedApi,ownerOrAdmin,adminOnly,writeActivity});
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found.' }));

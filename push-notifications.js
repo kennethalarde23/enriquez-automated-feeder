@@ -48,7 +48,7 @@ function start(admin, db, paths, liveDeviceStatus, directOnly = false) {
   function watch(path, handler){
     console.log('[PUSH] Watching:', path);
     db.ref(path).on('child_added',snap=>{
-      const d=snap.val()||{}; const raw=d.timestamp||d.createdAt||d.updatedAt; const at=typeof raw==='number'?raw:Date.parse(raw||'');
+      const d=snap.val()||{}; if(d.restoredFromBackup===true)return; const raw=d.timestamp||d.createdAt||d.updatedAt; const at=typeof raw==='number'?raw:Date.parse(raw||'');
       if(!Number.isFinite(at)||at<started-60000) {
         if (String(snap.key).startsWith('automatic_test_')) console.log('[PUSH] Test skipped (invalid or older timestamp):', snap.key, raw);
         return;
