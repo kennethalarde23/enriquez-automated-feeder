@@ -113,7 +113,7 @@ async function requireAdmin(req, res, next) {
 const ROLE_PERMISSIONS = Object.freeze({
   Admin: new Set(['dashboard','anomaly','schedules','records','device','alerts','device-settings','settings']),
   'Farm Owner': new Set(['dashboard','anomaly','schedules','records','device','alerts','settings']),
-  'Farm Worker': new Set(['dashboard','schedules','alerts','settings'])
+  'Farm Worker': new Set(['dashboard','anomaly','schedules','alerts','settings'])
 });
 function allowRoles(...allowed) {
   return async (req,res,next) => {
@@ -127,6 +127,7 @@ function allowRoles(...allowed) {
     } catch (_) { return res.status(500).json({error:'Could not verify access permissions.'}); }
   };
 }
+const anomalyReaders = allowRoles('Admin','Farm Owner','Farm Worker');
 const ownerOrAdmin = allowRoles('Farm Owner','Admin');
 const scheduleManagers = allowRoles('Admin','Farm Owner','Farm Worker');
 const adminOnly = allowRoles('Admin');
@@ -296,7 +297,7 @@ app.post('/api/device/sync', requireFirebase, async (req, res) => {
   }
 });
 // Per-hog dispensing status, using the same signed-in session as other dashboard APIs.
-app.get('/api/feeding-status', ...protectedApi, ownerOrAdmin, async (_req, res) => {
+app.get('/api/feeding-status', ...protectedApi, anomalyReaders, async (_req, res) => {
   try {
     const snapshot = (await db.ref('feedingStatus').get()).val() || {};
     const now=Date.now();
@@ -1473,7 +1474,7 @@ app.post('/api/device/pir-event', requireFirebase, async (req, res) => {
     return res.status(500).json({error:'Could not save PIR event; retry with the same eventId'});
   }
 });
-app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (req, res) => {
+app.get('/api/pir-activity', ...protectedApi, anomalyReaders, async (req, res) => {
   console.log("PIR TEST RUNNING");
   console.log('[PIR TEST] Updated endpoint reached');
 
@@ -1494,7 +1495,7 @@ app.get('/api/pir-activity', ...protectedApi, ownerOrAdmin, async (req, res) => 
       );
 
     return res.json({
-      events: req.query.history==='all'?events:events.slice(0,200),
+      events: req.userRole==='Farm Worker'?events.slice(0,12):req.query.history==='all'?events:events.slice(0,200),
       hogs: statusSnap.val() || {},
       generatedAt: new Date().toISOString()
     });
