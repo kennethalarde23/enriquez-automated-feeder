@@ -295,10 +295,16 @@
   }
   const selectedActivityIds = new Set();
   let currentDashboardActivity = [];
+  function activityColorVariant(group, groups) {
+    // Alternate by account key within each role, independent of recent activity order.
+    const role = g => /admin/i.test(g.role)?'admin':/owner/i.test(g.role)?'owner':/worker/i.test(g.role)?'worker':'unknown';
+    const peers = groups.filter(g => role(g) === role(group)).sort((a,b) => activityActorKey(a.items[0] || {}).localeCompare(activityActorKey(b.items[0] || {})));
+    return peers.indexOf(group) % 2 ? 'palette-alt' : 'palette-main';
+  }
   function sharedActivityCards(groups, totalActivity, shownCount) {
     if (!groups.length) return emptyState('No shared activity yet','Schedule changes, device requests, and other logged actions will appear here.');
     return `<div class="shared-actor-grid">${groups.map((g,i) => `
-      <article class="shared-actor-card ${/admin/i.test(g.role)?'role-admin':/owner/i.test(g.role)?'role-owner':'role-worker'}">
+      <article class="shared-actor-card ${/admin/i.test(g.role)?'role-admin':/owner/i.test(g.role)?'role-owner':/worker/i.test(g.role)?'role-worker':'role-unknown'} ${activityColorVariant(g, groups)}">
         <div class="shared-actor-top"><label class="shared-actor-select" title="Select all loaded activities for this user"><input type="checkbox" class="shared-actor-check" data-actor-index="${i}" aria-label="Select activities for ${escapeHtml(g.name)}"> Select</label><span class="shared-actor-avatar" aria-hidden="true">${escapeHtml(String(g.name).trim().slice(0,1).toUpperCase() || '?')}</span><span class="shared-actor-count">${g.items.length} ${g.items.length===1?'activity':'activities'}</span></div>
         <h3>${escapeHtml(g.name)}</h3>
         <span class="shared-actor-role">${escapeHtml(g.role)}</span>
@@ -376,8 +382,18 @@
       .activity-selection-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
       .shared-actor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px;margin-top:20px}
       .shared-actor-card{--card-accent:#16834c;--card-light:#e9f8ef;position:relative;isolation:isolate;overflow:hidden;padding:24px;border:1px solid #cfe9d9;border-radius:20px;background:linear-gradient(145deg,#f0fbf4 0%,#ffffff 68%);box-shadow:0 5px 18px rgba(19,91,57,.055);transition:box-shadow .22s,border-color .22s,transform .22s;min-width:0}
-      .shared-actor-card.role-admin{--card-accent:#7356ba;--card-light:#f0eafb;border-color:#ded4f3;background:linear-gradient(145deg,#f5f0ff 0%,#ffffff 68%)}
-      .shared-actor-card.role-owner{--card-accent:#bd7827;--card-light:#fff3df;border-color:#f0dfc3;background:linear-gradient(145deg,#fff7e8 0%,#ffffff 68%)}
+      .shared-actor-card.role-admin{--card-accent:#18734a;--card-light:#e3f5e9;--card-dark:#173b2c;--card-bright:#a6e8c3}
+      .shared-actor-card.role-admin.palette-alt{--card-accent:#a83242;--card-light:#fce8eb;--card-dark:#49232c;--card-bright:#ffbdc5}
+      .shared-actor-card.role-owner{--card-accent:#a95613;--card-light:#fff0dc;--card-dark:#492e1a;--card-bright:#ffd19b}
+      .shared-actor-card.role-owner.palette-alt{--card-accent:#795548;--card-light:#f2e7e0;--card-dark:#40302b;--card-bright:#eacbb9}
+      .shared-actor-card.role-worker{--card-accent:#245ca8;--card-light:#e5efff;--card-dark:#203653;--card-bright:#b9d6ff}
+      .shared-actor-card.role-worker.palette-alt{--card-accent:#825022;--card-light:#f6eadb;--card-dark:#45301e;--card-bright:#f1cda3}
+      .shared-actor-card.role-unknown{--card-accent:#52616b;--card-light:#edf1f4;--card-dark:#303940;--card-bright:#dce5eb}
+      .shared-actor-grid .shared-actor-card{border-color:var(--card-light);background:linear-gradient(145deg,var(--card-light),#fff 75%)}
+      html[data-theme=dark] .shared-actor-grid .shared-actor-card{background:linear-gradient(145deg,var(--card-dark),#191b1c 80%)!important;border-color:var(--card-accent)!important}
+      html[data-theme=dark] .shared-actor-grid .shared-actor-card :is(.shared-actor-avatar,.shared-actor-count,.shared-actor-role){background:var(--card-dark)!important;color:var(--card-bright)!important}
+      html[data-theme=dark] .shared-actor-grid .shared-actor-card .shared-actor-show{background:var(--card-accent)!important;color:#fff!important;border-color:var(--card-bright)!important}
+      html[data-theme=dark] .shared-actor-grid .shared-actor-card::after{background:var(--card-dark)}
       .shared-actor-card::before{content:'';position:absolute;inset:0 0 auto;height:5px;background:var(--card-accent)}
       .shared-actor-card::after{content:'';position:absolute;width:145px;height:145px;border-radius:50%;right:-60px;top:-60px;background:var(--card-light);opacity:.65;z-index:-1}
       .shared-actor-card:hover,.shared-actor-card:focus-within{border-color:var(--card-accent);box-shadow:0 14px 34px rgba(29,69,48,.14);transform:translateY(-3px)}
@@ -1064,17 +1080,17 @@ const rows = (d.hogs || []).map(h => {
     if (version !== routeVersion) return;
     checkAutoRefresh(version);
     const status = data.deviceStatus || {};
-    if(!document.getElementById("system-diag-css")){const link=document.createElement("link");link.id="system-diag-css";link.rel="stylesheet";link.href="/css/system-diagnostics.css?v=4";document.head.appendChild(link);}
+    if(!document.getElementById("system-diag-css")){const link=document.createElement("link");link.id="system-diag-css";link.rel="stylesheet";link.href="/css/system-diagnostics.css?v=5";document.head.appendChild(link);}
     body.innerHTML = `
       <section class="panel mt-20 admin-controller-modern"><div class="panel-heading"><div><h2>Controller Details</h2></div></div><div class="detail-list">${[['Device Identifier',val(status,['deviceId','id','name'])],['Signal Strength (RSSI)',val(status,['rssi','RSSI'])],['Firmware Version',val(status,['firmwareVersion','firmware'])],['Last Successful Sync',fmtDate(status.lastSyncAt)]].map(([k,v])=>`<div style="align-items:flex-start;text-align:left;min-width:0"><span style="text-align:left">${k}</span><strong style="text-align:left;align-self:flex-start;max-width:100%;overflow-wrap:anywhere;font-weight:700">${escapeHtml(v??'Not reported')}</strong></div>`).join('')}</div></section>
       <div class="content-grid">
         <section class="panel panel-wide" id="admin-shared-activity-slot">Loading shared activity…</section>
         <section class="panel admin-diagnostics-modern"><div class="panel-heading"><div><h2>System Testing</h2></div></div>
-          <div style="margin-bottom:16px"><button type="button" class="btn btn-primary btn-wide" id="run-network-test">Network Performance Test</button><p style="margin:8px 0 0;font-size:12px;line-height:1.6">Measures HTTP response latency and records ESP32 Wi-Fi signal strength.</p></div>
+          <div style="margin-bottom:16px"><button type="button" class="btn btn-primary btn-wide" id="run-network-test">Network Performance Test</button><p class="admin-tool-description">Measures website-to-server response latency and displays the ESP32 Wi-Fi signal strength when available.</p></div>
           
 
 
-          <div class="panel-heading"><div><h2>Data Management</h2></div></div><a class="btn btn-primary btn-wide" href="/settings.html#historical-backup">Backup &amp; Restore</a><p class="form-note">Protect historical monitoring records through Settings.</p>
+          <div class="panel-heading"><div><h2>Data Management</h2></div></div><a class="btn btn-primary btn-wide" href="/settings.html#historical-backup">Backup &amp; Restore</a><p class="admin-tool-description">Downloads historical records and restores missing records without overwriting existing data or changing feeding schedules.</p>
         </section>
       </div>
 `;
@@ -1093,7 +1109,7 @@ const rows = (d.hogs || []).map(h => {
   function openNetworkTest() {
     if (!mayAccess('device-settings') || document.querySelector('.system-diag-dialog')) return;
     if (!document.getElementById('system-diag-css')) {
-      const link=document.createElement('link'); link.id='system-diag-css'; link.rel='stylesheet'; link.href='/css/system-diagnostics.css?v=4'; document.head.appendChild(link);
+      const link=document.createElement('link'); link.id='system-diag-css'; link.rel='stylesheet'; link.href='/css/system-diagnostics.css?v=5'; document.head.appendChild(link);
     }
     const dialog=document.createElement('dialog'); dialog.className='system-diag-dialog network-test-dialog';
     dialog.setAttribute('aria-labelledby','network-test-title');
