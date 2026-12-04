@@ -34,8 +34,22 @@ exports.install = function(app,{db,protectedApi,requireKnownRole,adminOnly,permi
       const stored=(await db().ref('userRoles').child(uid).get()).val();const role=stored==='Farm Owner/Admin'?'Admin':stored;
       if(!permissions[role]?.has(feature))return res.status(409).json({error:'Use User Management to assign the appropriate role before marking this request approved.'});
     }
-    const result=await base().child(uid).child(feature).transaction(old=>old?.status==='Pending'&&old.id===id?{...old,status:decision,resolvedAt:new Date().toISOString(),reviewedBy:req.user.uid}:undefined);
-    if(!result.committed)return res.status(409).json({error:'Another reviewer already resolved this request.'});
+    const ref=base().child(uid).child(feature);
+    // Returning the current value (including null) lets RTDB reconcile a cold cache
+    // with the server instead of aborting before the server sees the transaction.
+    let changed=false;
+    const result=await ref.transaction(old=>{
+      changed=old?.status==='Pending'&&old.id===id;
+      return changed?{...old,status:decision,resolvedAt:new Date().toISOString(),reviewedBy:req.user.uid}:old;
+    });
+    const current=result.snapshot.val();
+    if(!result.committed)return res.status(409).json({error:'Review could not be saved. Refresh the request list and try again.'});
+    if(!current)return res.status(404).json({error:'This request no longer exists.'});
+    if(current.id!==id)return res.status(409).json({error:'A newer request has replaced this request. Review the latest entry.'});
+    if(!changed){
+      if(current.status===decision)return res.json({message:'Request already '+decision.toLowerCase()+'.',status:current.status});
+      return res.status(409).json({error:'This request is currently '+String(current.status||'unknown').toLowerCase()+'. Review the updated request list.'});
+    }
     try{await writeActivity(req,decision+' access request','Access requests',{uid,feature});}catch(e){console.error('[ACCESS AUDIT]',e.code);}
     res.json({message:'Request '+decision.toLowerCase()+'.'});
   }));
