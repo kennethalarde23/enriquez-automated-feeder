@@ -1696,6 +1696,7 @@ app.get('/api/admin/diagnostics', ...protectedApi, requireAdmin, async (_req, re
   res.json({checks,checkedAt:new Date().toISOString()});
 });
 
+require('./access-requests').install(app,{db:()=>db,protectedApi,requireKnownRole,adminOnly,permissions:ROLE_PERMISSIONS,writeActivity});
 require('./historical-backup').install(app,{db:()=>db,paths,protectedApi,ownerOrAdmin,adminOnly,writeActivity});
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
