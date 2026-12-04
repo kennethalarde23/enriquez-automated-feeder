@@ -12,8 +12,8 @@
 #include "HX711.h"
 #include <math.h>
 
-const char* WIFI_SSID = "vj";
-const char* WIFI_PASSWORD = "lontoc08";
+const char* WIFI_SSID = "Enriquez 2.4G";
+const char* WIFI_PASSWORD = "pamfilomejico";
 const char* SERVER = "https://enriquez-automated-feeder.vercel.app"; 
 const char* DEVICE_TOKEN = "e5d402b5962a6f2e8695725d19db01afc4cb0be9c6e061b279ba28be4c3e94ba";
 const char* DEVICE_ID = "hog-controller-01";
