@@ -133,3 +133,7 @@
 }
 @media(max-width:820px){.auth-body .auth-panel{min-height:0;padding:24px 16px}.auth-body .auth-card{width:100%;max-width:480px}.auth-body .auth-page-footer{padding:16px}.auth-body .auth-form-wrap input:not([type=checkbox]){font-size:16px}}
 @media(prefers-reduced-motion:reduce){.auth-body .auth-hero,.auth-body .auth-panel,.auth-body .auth-hero-content{transition:none!important}}
+
+/* Center the sign-in label independently of the trailing arrow. */
+.auth-body:not(.auth-registering) #auth-submit { position:relative; display:flex; justify-content:center; align-items:center; text-align:center; padding-inline:2.5rem; }
+.auth-body:not(.auth-registering) #auth-submit > span { position:absolute; right:1rem; top:50%; transform:translateY(-50%); }
