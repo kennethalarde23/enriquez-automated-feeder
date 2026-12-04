@@ -490,11 +490,6 @@ function stockPercentOf(stock) {
   if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 0 || weight > FEED_CAPACITY_KG * 1.2) return null;
   return percentFromWeight(weight);
 }
-async function stockBlockReason() {
-  const stock=await read('stock'), p=stockPercentOf(stock);
-  if(p===null || !Number.isFinite(Date.parse(stock?.updatedAt||'')) || Date.now()-Date.parse(stock.updatedAt)>60000) return 'Feed stock reading unavailable or stale. Connect the feeder and wait for a fresh reading.';
-  return p<=10?'Critical feed stock (10% or below). Refill before scheduling.':null;
-}
 // ESP32 main-container feed stock readings (calibrated kilograms only).
 app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
   if (!deviceAuthorized(req, res)) return;
@@ -529,7 +524,7 @@ app.post('/api/device/feed-stock', requireFirebase, async (req, res) => {
     const date = Object.fromEntries(day);
     const key = `stock_${date.year}${date.month}${date.day}_${band}`;
     if(band!=='NORMAL') {
-      const item={title:band==='CRITICAL'?'Critical feed stock':'Low feed stock warning',message:`Feed stock is ${percentage}%. ${band==='CRITICAL'?'Refill required before scheduling.':'Please refill the main container.'}`,type:band==='CRITICAL'?'alert':'warning',timestamp,source:'esp32'};
+      const item={title:band==='CRITICAL'?'Critical feed stock':'Low feed stock warning',message:`Feed stock is ${percentage}%. ${band==='CRITICAL'?'Refill the main container promptly.':'Please refill the main container.'}`,type:band==='CRITICAL'?'alert':'warning',timestamp,source:'esp32'};
       // Persistent daily deduplication survives server restarts and alert deletion.
       const claim=await db.ref(`stockAlertDaily/${key}`).transaction(old=>old===null?{timestamp}:undefined,undefined,false);
       if(claim.committed) {
@@ -741,7 +736,6 @@ app.get('/api/schedule-capabilities', ...protectedApi, (_req, res) => {
 // Farm Owner, Farm Worker, and Admin can manage feeding schedules. Device configuration remains Admin-only.
 app.post('/api/schedules', ...protectedApi, scheduleManagers, async (req, res) => {
   try {
-    const stockBlock=await stockBlockReason(); if(stockBlock) return res.status(409).json({error:stockBlock});
     // Saving a future plan does not dispatch or modify an already reserved command.
     const { time, amountKg, pen, enabled = true, days = [], mode = 'weekly', date = null, meal = 'custom', meals: requestedMeals } = req.body || {};
     if (!['once','weekly'].includes(mode)) return res.status(400).json({error:'Choose one-time or weekly schedule.'});
@@ -797,7 +791,6 @@ app.patch('/api/schedules/:id', ...protectedApi, scheduleManagers, async (req, r
       const active=Object.values(await recoverStaleRtcClaims()).some(c=>c?.rtcAdvance && c.status==='claimed' && (!Array.isArray(c.scheduleIds) || c.scheduleIds.includes(req.params.id)));
       if(active) return res.status(409).json({error:'This schedule is already reserved on the controller. Its stored occurrence cannot be edited until resolved.'});
     }
-    if(req.body.enabled!==false){const reason=await stockBlockReason();if(reason)return res.status(409).json({error:reason});}
     const allowed = {};
     if (typeof req.body.enabled === 'boolean') allowed.enabled = req.body.enabled;
     if (req.body.time && /^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.time)) allowed.time = req.body.time;
@@ -916,7 +909,6 @@ function deviceAuthorized(req, res) {
 }
 app.post('/api/feeding-assignments', ...protectedApi, requireOwnerAdmin, async (req,res) => {
   try {
-    const stockBlock=await stockBlockReason(); if(stockBlock) return res.status(409).json({error:stockBlock});
     if (process.env.ENABLE_REMOTE_DISPENSE !== 'true')
       return res.status(403).json({error:'Remote dispensing disabled. Set ENABLE_REMOTE_DISPENSE=true only after hardware safety checks.'});
     const items = req.body?.assignments;
@@ -1030,7 +1022,6 @@ async function dispatchScheduledFeedings() {
     await expirePendingFeedings();
     await recoverStaleRtcClaims();
     if (!AUTO_SCHEDULE_ENABLED || process.env.ENABLE_RTC_OFFLINE === 'true') return;
-    if(await stockBlockReason()) return;
     const clock = scheduleClock();
     const clockKey = `${clock.isoDate} ${clock.time}`;
     const schedules = (await db.ref(paths.schedules).get()).val() || {};
@@ -1123,7 +1114,6 @@ app.get('/api/device/rtc-next', requireFirebase, async (req,res)=>{
     const commands=await recoverStaleRtcClaims();
     const reserved=Object.entries(commands).find(([,c])=>c?.status==='claimed' && c.rtcAdvance===true);
     if(reserved) return res.json({serverEpoch:epoch,command:{id:reserved[0],...reserved[1]}});
-    if(await stockBlockReason()) return res.json({serverEpoch:epoch,command:null});
     if(cooldownRemaining(commands,now)) return res.json({serverEpoch:epoch,command:null});
     if(Object.values(commands).some(c=>c?.type==='feeding_assignment' && (c.status==='claimed'||(c.status==='pending'&&Date.parse(c.expiresAt)>now)))) return res.json({serverEpoch:epoch,command:null});
     const schedules=(await db.ref(paths.schedules).get()).val()||{};
@@ -1180,7 +1170,6 @@ app.get('/api/device/next-feeding', requireFirebase, async (req, res) => {
         error: 'Device ID mismatch'
       });
     }
-    if(await stockBlockReason()) return res.json({command:null});
     const all = (await db.ref(paths.commands).get()).val() || {};
     const now = Date.now();
     const remainingCooldown = cooldownRemaining(all, now);
