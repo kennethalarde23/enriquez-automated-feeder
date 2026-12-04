@@ -113,7 +113,7 @@ async function requireAdmin(req, res, next) {
 const ROLE_PERMISSIONS = Object.freeze({
   Admin: new Set(['dashboard','anomaly','schedules','records','device','alerts','device-settings','settings']),
   'Farm Owner': new Set(['dashboard','anomaly','schedules','records','device','alerts','settings']),
-  'Farm Worker': new Set(['dashboard','anomaly','schedules','alerts','settings'])
+  'Farm Worker': new Set(['dashboard','schedules','alerts','settings'])
 });
 function allowRoles(...allowed) {
   return async (req,res,next) => {
@@ -127,7 +127,20 @@ function allowRoles(...allowed) {
     } catch (_) { return res.status(500).json({error:'Could not verify access permissions.'}); }
   };
 }
-const anomalyReaders = allowRoles('Admin','Farm Owner','Farm Worker');
+const accessRequests = require('./access-requests');
+async function workerGrants(uid) { return accessRequests.grants(db, uid); }
+function featureReaders(feature) {
+  return async (req,res,next) => {
+    res.set('Cache-Control','no-store');
+    try {
+      const stored=(await db.ref('userRoles').child(req.user.uid).get()).val();
+      const role=stored==='Farm Owner/Admin'?'Admin':normalizeRole(stored);
+      if (!ROLE_PERMISSIONS[role]?.has(feature) && !(role==='Farm Worker' && (await workerGrants(req.user.uid)).includes(feature))) return res.status(403).json({error:'Access restricted for your assigned role.'});
+      req.userRole=role; next();
+    } catch(e) {res.status(503).json({error:'Could not verify access permissions.'});}
+  };
+}
+const anomalyReaders = featureReaders('anomaly');
 const ownerOrAdmin = allowRoles('Farm Owner','Admin');
 const scheduleManagers = allowRoles('Admin','Farm Owner','Farm Worker');
 const adminOnly = allowRoles('Admin');
@@ -341,7 +354,8 @@ app.get('/api/me', ...protectedApi, async (req, res) => {
       storedRole = result.snapshot.val();
     }
     const role = storedRole === 'Farm Owner/Admin' ? 'Admin' : (normalizeRole(storedRole) || 'Farm Worker');
-    res.json({ uid: req.user.uid, email: req.user.email || '', displayName: req.user.name || '', role });
+    res.set('Cache-Control','no-store');
+    res.json({ uid: req.user.uid, email: req.user.email || '', displayName: req.user.name || '', role, readOnlyFeatures: role==='Farm Worker'?await workerGrants(req.user.uid):[] });
   } catch (_) { res.status(500).json({ error: 'Could not retrieve your assigned role.' }); }
 });
 // Firebase Authentication REST endpoints. CAPTCHA is intentionally not used.
@@ -591,10 +605,10 @@ app.post('/api/admin/history-cleanup', ...protectedApi, adminOnly, async (req,re
     res.json({deleted:count});
   } catch(err){console.error('History cleanup:',err.message);res.status(500).json({error:'Cleanup failed. Refresh and verify remaining records.'});}
 });
-app.get('/api/feeding-records', ...protectedApi, ownerOrAdmin, async (req, res) => {
+app.get('/api/feeding-records', ...protectedApi, featureReaders('records'), async (req, res) => {
   try {
     const rows = objectValues(await read('records')).sort((a,b) => String(pick(b,['timestamp','createdAt','date'])||'').localeCompare(String(pick(a,['timestamp','createdAt','date'])||'')));
-    res.json({ records: rows });
+    res.json({ records: req.userRole==='Farm Worker'?rows.slice(0,50):rows });
   } catch (err) { res.status(500).json({ error: 'Could not read feeding records.', detail: err.message }); }
 });
 app.get('/api/schedules', ...protectedApi, async (req, res) => {
@@ -1515,7 +1529,7 @@ app.get('/api/admin/users', ...protectedApi, adminOnly, async (req,res) => {
     const page = await admin.auth().listUsers(50, typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined);
     const users = await Promise.all(page.users.map(async u => {
       const stored = (await db.ref('userRoles').child(u.uid).get()).val();
-      return {uid:u.uid,email:u.email || '',disabled:u.disabled,role:stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored) || 'Farm Worker'};
+      return {uid:u.uid,email:u.email || '',disabled:u.disabled,readOnlyFeatures:await workerGrants(u.uid),role:stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored) || 'Farm Worker'};
     }));
     res.json({users,nextPageToken:page.pageToken || null});
   } catch(e) { console.error('[USERS]',e.code); res.status(500).json({error:'Could not load registered accounts.'}); }
@@ -1623,6 +1637,7 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
     updates[`notificationDevices/${uid}`]=null;
     updates[`adminDeletionUnlocks/${uid}`]=null;
     updates[`userRoles/${uid}`]=null;
+    updates[`accessRequests/${uid}/_grants`]=null;
     await db.ref().update(updates);
     await auth.deleteUser(uid);
     try { await writeActivity(req,'Deleted account','User management',{uid,email:user.email||''}); } catch(e) { console.error('[AUDIT]',e.code); }

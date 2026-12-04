@@ -1,5 +1,10 @@
 'use strict';
 // Isolated request inbox. No writes to roles, schedules, commands or feeding data.
+const grantable = new Set(['anomaly','records']);
+exports.grants = async (db,uid) => {
+  const value=(await db.ref('accessRequests').child(uid).child('_grants').get()).val()||{};
+  return [...grantable].filter(f=>value[f]?.mode==='read-only');
+};
 exports.install = function(app,{db,protectedApi,requireKnownRole,adminOnly,permissions,writeActivity}) {
   const features = new Set(['anomaly','records','account','issue','other']);
   const historicalFeatures = new Set([...features,'device-settings']);
@@ -8,7 +13,7 @@ exports.install = function(app,{db,protectedApi,requireKnownRole,adminOnly,permi
   const rows = obj => Object.values(obj||{}).filter(x=>x && typeof x==='object');
   const validUid = s => typeof s==='string' && /^[^.#$\[\]/\x00-\x1f\x7f]{1,128}$/.test(s);
   app.get('/api/access-requests',...protectedApi,requireKnownRole,wrap(async(req,res)=>{
-    const snap=await base().child(req.user.uid).get();res.json({requests:rows(snap.val())});
+    const snap=await base().child(req.user.uid).get();res.json({requests:rows(snap.val()).filter(x=>features.has(x.feature)||historicalFeatures.has(x.feature))});
   }));
   app.post('/api/access-requests',...protectedApi,requireKnownRole,wrap(async(req,res)=>{
     const {feature,reason}=req.body||{};
@@ -28,24 +33,33 @@ exports.install = function(app,{db,protectedApi,requireKnownRole,adminOnly,permi
   }));
   app.post('/api/admin/access-requests/review',...protectedApi,adminOnly,wrap(async(req,res)=>{
     const {uid,feature,id,decision,response}=req.body||{};
-    if(!validUid(uid)||!historicalFeatures.has(feature)||typeof id!=='string'||!['Resolved','Declined'].includes(decision)||typeof response!=='string'||response.trim().length<5||response.trim().length>500)return res.status(400).json({error:'Invalid review.'});
-    const ref=base().child(uid).child(feature);
-    // Returning the current value (including null) lets RTDB reconcile a cold cache
-    // with the server instead of aborting before the server sees the transaction.
+    if(!validUid(uid)||!historicalFeatures.has(feature)||typeof id!=='string'||!['Resolved','Declined','GrantReadOnly'].includes(decision)||typeof response!=='string'||response.trim().length<5||response.trim().length>500)return res.status(400).json({error:'Invalid review.'});
+    if(decision==='GrantReadOnly') {
+      if(!grantable.has(feature)||(await db().ref('userRoles').child(uid).get()).val()!=='Farm Worker') return res.status(403).json({error:'Only Farm Workers may receive these read-only grants.'});
+    }
+    const ref=base().child(uid);
+    const at=new Date().toISOString();
     let changed=false;
     const result=await ref.transaction(old=>{
-      changed=old?.status==='Pending'&&old.id===id;
-      return changed?{...old,status:decision,response:response.trim(),resolvedAt:new Date().toISOString(),reviewedBy:req.user.uid}:old;
+      const request=old?.[feature];
+      changed=request?.status==='Pending'&&request.id===id&&request.uid===uid&&request.feature===feature&&(decision!=='GrantReadOnly'||request.role==='Farm Worker');
+      if(!changed)return old;
+      const next={...old,[feature]:{...request,status:decision==='Declined'?'Declined':'Resolved',action:decision,response:response.trim(),resolvedAt:at,reviewedBy:req.user.uid}};
+      if(decision==='GrantReadOnly')next._grants={...old._grants,[feature]:{mode:'read-only',grantedBy:req.user.uid,grantedAt:at,requestId:id}};
+      return next;
     });
-    const current=result.snapshot.val();
-    if(!result.committed)return res.status(409).json({error:'Review could not be saved. Refresh the request list and try again.'});
-    if(!current)return res.status(404).json({error:'This request no longer exists.'});
-    if(current.id!==id)return res.status(409).json({error:'A newer request has replaced this request. Review the latest entry.'});
-    if(!changed){
-      if(current.status===decision)return res.json({message:'Request already '+decision.toLowerCase()+'.',status:current.status});
-      return res.status(409).json({error:'This request is currently '+String(current.status||'unknown').toLowerCase()+'. Review the updated request list.'});
-    }
-    try{await writeActivity(req,decision+' assistance request','Administrative requests',{uid,feature});}catch(e){console.error('[ACCESS AUDIT]',e.code);}
-    res.json({message:'Request '+decision.toLowerCase()+'.'});
+    const current=result.snapshot.val()?.[feature];
+    if(!result.committed||!current||current.id!==id||(!changed&&current.action!==decision))return res.status(409).json({error:'Request already reviewed or replaced. Refresh the list.'});
+    if(changed)try{await writeActivity(req,decision+' assistance request','Administrative requests',{uid,feature});}catch(e){console.error('[ACCESS AUDIT]',e.code);}
+    res.json({message:decision==='GrantReadOnly'?'Read-only access granted.':'Request reviewed.'});
+
   }));
+  app.post('/api/admin/access-requests/revoke',...protectedApi,adminOnly,wrap(async(req,res)=>{
+    const {uid,feature}=req.body||{};
+    if(!validUid(uid)||!grantable.has(feature))return res.status(400).json({error:'Invalid permission.'});
+    await base().child(uid).child('_grants').child(feature).remove();
+    try{await writeActivity(req,'Revoked read-only access','Administrative requests',{uid,feature});}catch(e){console.error('[ACCESS AUDIT]',e.code);}
+    res.json({message:'Read-only access revoked.'});
+  }));
+
 };
