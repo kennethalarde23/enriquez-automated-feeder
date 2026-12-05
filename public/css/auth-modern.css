@@ -137,3 +137,6 @@
 /* Center the sign-in label independently of the trailing arrow. */
 .auth-body:not(.auth-registering) #auth-submit { position:relative; display:flex; justify-content:center; align-items:center; text-align:center; padding-inline:2.5rem; }
 .auth-body:not(.auth-registering) #auth-submit > span { position:absolute; right:1rem; top:50%; transform:translateY(-50%); }
+
+.auth-body.auth-registering #auth-submit{position:relative;display:flex;justify-content:center;align-items:center;text-align:center;padding-inline:2.5rem}
+.auth-body.auth-registering #auth-submit>span{position:absolute;right:1rem;top:50%;transform:translateY(-50%)}

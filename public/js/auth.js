@@ -74,7 +74,7 @@
     subtitle.textContent = registering
       ? 'Create your account to access the farm portal.'
       : 'Sign in to access your farm dashboard. Your saved role will be displayed automatically.';
-    submit.innerHTML = registering ? 'Create account <span>→</span>' : 'Sign in <span>→</span>';
+    submit.innerHTML = registering ? 'Create Account <span>→</span>' : 'Sign in <span>→</span>';
     switcher.firstChild.textContent = registering ? 'Already registered? ' : 'New to the portal? ';
     toggle.textContent = registering ? 'Sign in' : 'Create an account';
     password.autocomplete = registering ? 'new-password' : 'current-password';

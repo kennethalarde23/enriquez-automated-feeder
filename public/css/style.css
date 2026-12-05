@@ -743,3 +743,30 @@ html[data-theme="dark"] #system-info-dialog .info-dialog-head h2{color:#f2f2f2!i
 html[data-theme="dark"] #system-info-dialog .guide-section h3{color:#8ce5b4!important;}
 html[data-theme="dark"] #system-info-dialog .guide-section p{color:#e5e5e5!important;}
 html[data-theme="dark"] #system-info-dialog .info-dialog-close{background:#292929!important;color:#f2f2f2!important;}
+
+/* Version 2.0 dashboard and personal request presentation */
+.release-version{display:block;text-align:center;font-size:.72rem;opacity:.85}
+.request-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.exact-chart-dialog{width:min(540px,calc(100% - 28px));max-height:85dvh;padding:0;border:1px solid #c9ded3;border-radius:20px;background:#f8fcf9;color:#173b30;overflow:hidden}
+.exact-chart-dialog[open]{display:flex;flex-direction:column}
+.exact-chart-dialog::backdrop{background:#102d29aa;backdrop-filter:blur(4px)}
+.exact-chart-dialog header{display:flex;align-items:center;gap:12px;padding:20px;background:linear-gradient(120deg,#104b39,#18764e);color:white}
+.exact-chart-dialog header img{width:48px;height:48px;object-fit:contain;background:white;border-radius:50%}
+.exact-chart-dialog header h2,.exact-chart-dialog header p{color:white;margin:4px 0}.exact-chart-dialog header small{font-size:.65rem;letter-spacing:.07em}
+.exact-chart-x{margin-left:auto;background:transparent;border:0;color:white;font-size:28px;cursor:pointer}
+.exact-chart-body{overflow:auto;padding:18px;min-height:0}.exact-chart-body>p{margin:0 0 14px}.exact-chart-dialog footer{padding:14px 18px;border-top:1px solid #c9ded3}
+.exact-chart-dialog .chart-data-entry{display:flex;flex-wrap:wrap;padding:14px}.exact-chart-dialog .chart-data-numbers{width:100%;padding:0;display:grid;grid-template-columns:1fr 1fr}.exact-chart-dialog .chart-data-numbers>span{font-size:1rem;padding:12px}.exact-chart-dialog .chart-data-meta strong{font-size:.9rem}
+html[data-theme="dark"] .exact-chart-dialog{background:#141414;color:#f1f5f3;border-color:#414141}html[data-theme="dark"] .exact-chart-dialog .chart-data-measured{background:#183d30;color:#a7f3d0}html[data-theme="dark"] .exact-chart-dialog .chart-data-target{background:#203b59;color:#bfdbfe}
+.dashboard-metrics>.metric-card.stock-critical{--stock-bg:#fee2e2;--stock-edge:#dc2626;--stock-glow:#dc262655}
+.dashboard-metrics>.metric-card.stock-low{--stock-bg:#fff1bd;--stock-edge:#b77900;--stock-glow:#d6a00055}
+.dashboard-metrics>.metric-card.stock-normal{--stock-bg:#dcfce7;--stock-edge:#16834b;--stock-glow:transparent}
+.dashboard-metrics>.metric-card.stock-unknown{--stock-bg:#edf1f3;--stock-edge:#64748b;--stock-glow:transparent}
+html[data-theme="dark"] .dashboard-metrics>.metric-card.stock-critical{--stock-bg:#421c20;--stock-edge:#fb7185;--stock-glow:#fb718555}
+html[data-theme="dark"] .dashboard-metrics>.metric-card.stock-low{--stock-bg:#403410;--stock-edge:#facc15;--stock-glow:#facc1555}
+html[data-theme="dark"] .dashboard-metrics>.metric-card.stock-normal{--stock-bg:#123b29;--stock-edge:#4ade80}
+html[data-theme="dark"] .dashboard-metrics>.metric-card.stock-unknown{--stock-bg:#252b32;--stock-edge:#94a3b8}
+html .dashboard-metrics>.metric-card[class*="stock-"]:nth-child(1),html[data-theme="dark"] .dashboard-metrics>.metric-card[class*="stock-"]:nth-child(1){background:var(--stock-bg)!important;border-color:var(--stock-edge)!important;border-left:4px solid var(--stock-edge)!important;position:relative}
+html .dashboard-metrics>.metric-card[class*="stock-"] .metric-icon{background:var(--stock-bg)!important;color:var(--stock-edge)!important}
+.dashboard-metrics>.stock-critical::after,.dashboard-metrics>.stock-low::after{content:"";position:absolute;inset:0;border:2px solid var(--stock-edge);border-radius:inherit;pointer-events:none;animation:stock-pulse 2.6s ease-in-out infinite}
+@keyframes stock-pulse{0%,100%{opacity:.25;box-shadow:0 0 0 0 transparent}50%{opacity:1;box-shadow:0 0 12px 2px var(--stock-glow)}}
+@media(prefers-reduced-motion:reduce){.dashboard-metrics>.stock-critical::after,.dashboard-metrics>.stock-low::after{animation:none}}

@@ -13,14 +13,14 @@ exports.install = function(app,{db,protectedApi,requireKnownRole,adminOnly,permi
   const rows = obj => Object.values(obj||{}).filter(x=>x && typeof x==='object');
   const validUid = s => typeof s==='string' && /^[^.#$\[\]/\x00-\x1f\x7f]{1,128}$/.test(s);
   app.get('/api/access-requests',...protectedApi,requireKnownRole,wrap(async(req,res)=>{
-    const snap=await base().child(req.user.uid).get();res.json({requests:rows(snap.val()).filter(x=>features.has(x.feature)||historicalFeatures.has(x.feature))});
+    const snap=await base().child(req.user.uid).get();const data=snap.val()||{};res.json({requests:[...rows(data),...rows(data._history)].filter(x=>x.uid===req.user.uid&&historicalFeatures.has(x.feature))});
   }));
   app.post('/api/access-requests',...protectedApi,requireKnownRole,wrap(async(req,res)=>{
     const {feature,reason}=req.body||{};
     if(!features.has(feature)||req.userRole==='Admin'||typeof reason!=='string'||reason.trim().length<5||reason.trim().length>500) return res.status(400).json({error:'Select a category and provide a message (5–500 characters).'});
     const entry={uid:req.user.uid,email:req.user.email||'',role:req.userRole,feature,reason:reason.trim(),status:'Pending',createdAt:new Date().toISOString(),id:base().push().key};
-    const result=await base().child(req.user.uid).child(feature).transaction(old=>old?.status==='Pending'||(old?.createdAt && Date.now()-Date.parse(old.createdAt)<60000)?old:entry);
-    if(!result.committed||result.snapshot.val()?.id!==entry.id)return res.status(409).json({error:'A request is already pending or was submitted recently.'});
+    const result=await base().child(req.user.uid).transaction(old=>{const data=old||{},previous=data[feature];if(previous?.status==='Pending'||(previous?.createdAt&&Date.now()-Date.parse(previous.createdAt)<60000))return;const next={...data,[feature]:entry};if(previous?.id&&previous.uid===req.user.uid)next._history={...data._history,[previous.id]:previous};return next;});
+    if(!result.committed||result.snapshot.val()?.[feature]?.id!==entry.id)return res.status(409).json({error:'A request is already pending or was submitted recently.'});
     res.status(201).json({message:'Assistance request submitted.'});
   }));
   app.post('/api/access-requests/cancel',...protectedApi,requireKnownRole,wrap(async(req,res)=>{
