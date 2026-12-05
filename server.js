@@ -69,11 +69,19 @@ async function createLoginSession(res, idToken, rememberMe) {
   const sessionCookie = await admin.auth().createSessionCookie(idToken, { expiresIn });
   setAuthCookie(res, sessionCookie, Boolean(rememberMe));
 }
+async function websiteRole(uid) {
+  const stored = (await db.ref(`userRoles/${uid}`).get()).val();
+  return stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored);
+}
 async function requireUser(req, res, next) {
   const sessionCookie = readCookie(req, 'enriquez_session');
   if (!sessionCookie) return res.status(401).json({ error: 'Please sign in to continue.' });
   try {
     req.user = await admin.auth().verifySessionCookie(sessionCookie, true);
+    if (!await websiteRole(req.user.uid)) {
+      clearAuthCookie(res);
+      return res.status(403).json({error: 'This account is not registered for website access.'});
+    }
     next();
   } catch (_) {
     clearAuthCookie(res);
@@ -344,16 +352,8 @@ app.get('/api/device-connectivity', ...protectedApi, async (_req, res) => {
 // Roles are assigned in Realtime Database at userRoles/{Firebase UID}. The login dropdown is checked against this server-side role.
 app.get('/api/me', ...protectedApi, async (req, res) => {
   try {
-    const roleRef = db.ref(`userRoles/${req.user.uid}`);
-    const snap = await roleRef.get();
-    let storedRole = snap.val();
-    // Older accounts may exist in Firebase Auth without a role mapping.
-    // Persist the safe default once; never overwrite an already assigned role.
-    if (!normalizeRole(storedRole) && storedRole !== 'Farm Owner/Admin') {
-      const result = await roleRef.transaction(currentRole => currentRole || 'Farm Worker');
-      storedRole = result.snapshot.val();
-    }
-    const role = storedRole === 'Farm Owner/Admin' ? 'Admin' : (normalizeRole(storedRole) || 'Farm Worker');
+    const role = await websiteRole(req.user.uid);
+    if (!role) return res.status(403).json({error:'This account is not registered for website access.'});
     res.set('Cache-Control','no-store');
     res.json({ uid: req.user.uid, email: req.user.email || '', displayName: req.user.name || '', role, readOnlyFeatures: role==='Farm Worker'?await workerGrants(req.user.uid):[] });
   } catch (_) { res.status(500).json({ error: 'Could not retrieve your assigned role.' }); }
@@ -371,6 +371,7 @@ app.post('/api/auth/login', async (req, res) => {
     });
     const data = await response.json();
     if (!response.ok) return res.status(401).json({ error: authMessage(data.error?.message) });
+    if (!await websiteRole(data.localId)) return res.status(403).json({error:'This account is not registered for website access. Please use the mobile application or contact an administrator.'});
     await createLoginSession(res, data.idToken, rememberMe);
     return res.json({ user: { uid: data.localId, email: data.email, displayName: data.displayName || '' } });
   } catch (err) { return res.status(500).json({ error: 'Login could not be completed.', detail: err.message }); }
@@ -1517,8 +1518,8 @@ app.get('/api/admin/users', ...protectedApi, adminOnly, async (req,res) => {
   try {
     const page = await admin.auth().listUsers(50, typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined);
     const users = await Promise.all(page.users.map(async u => {
-      const stored = (await db.ref('userRoles').child(u.uid).get()).val();
-      return {uid:u.uid,email:u.email || '',disabled:u.disabled,readOnlyFeatures:await workerGrants(u.uid),role:stored === 'Farm Owner/Admin' ? 'Admin' : normalizeRole(stored) || 'Farm Worker'};
+      const role = await websiteRole(u.uid);
+      return {uid:u.uid,email:u.email || '',disabled:u.disabled,accountType:role?'website':'auth_only',readOnlyFeatures:role?await workerGrants(u.uid):[],role};
     }));
     res.json({users,nextPageToken:page.pageToken || null});
   } catch(e) { console.error('[USERS]',e.code); res.status(500).json({error:'Could not load registered accounts.'}); }
@@ -1530,8 +1531,8 @@ app.put('/api/admin/users/:uid/role', ...protectedApi, adminOnly, async (req,res
     if(uid===req.user.uid) return res.status(403).json({error:'Your Admin account is protected.'});
     const user=await admin.auth().getUser(uid);
     if(user.disabled) return res.status(403).json({error:'Disabled accounts cannot be assigned roles.'});
-    const result=await db.ref('userRoles').child(uid).transaction(old => ['Admin','Farm Owner/Admin'].includes(old) ? undefined : role);
-    if(!result.committed) return res.status(403).json({error:'Existing Admin accounts are protected.'});
+    const result=await db.ref('userRoles').child(uid).transaction(old => !normalizeRole(old) || old === 'Admin' ? undefined : role);
+    if(!result.committed) return res.status(403).json({error:'Only existing non-admin website accounts can be assigned roles.'});
     try { await writeActivity(req,'Changed user role','User management',{uid,role}); } catch(e) { console.error('[AUDIT]',e.code); }
     res.json({message:'Account role saved successfully.'});
   } catch(e) { console.error('[ROLE]',e.code); res.status(500).json({error:'Could not save account role.'}); }
@@ -1624,6 +1625,7 @@ app.delete('/api/admin/users/:uid', ...protectedApi, adminOnly, async (req,res) 
       else updates[`${paths.schedules}/${id}`]=null;
     }
     updates[`notificationDevices/${uid}`]=null;
+    updates[`mobileProfiles/${uid}`]=null;
     updates[`adminDeletionUnlocks/${uid}`]=null;
     updates[`userRoles/${uid}`]=null;
     updates[`accessRequests/${uid}/_grants`]=null;

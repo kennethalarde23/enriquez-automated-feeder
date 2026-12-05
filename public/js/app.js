@@ -1216,11 +1216,21 @@ const rows = (d.hogs || []).map(h => {
     if (role === 'Admin' && page === 'device-settings') {
       const panel = document.createElement('section');
       panel.className = 'panel mt-20';
-      panel.innerHTML = `<div class="panel-heading"><div><h2>User Management</h2></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-light" id="admin-protection" type="button" aria-pressed="false">🔒 Admin Protection: Locked</button><button class="btn btn-light" id="users-refresh">Refresh Accounts</button></div></div><p id="users-feedback" role="status" aria-live="polite"></p><div id="users-list" class="form-stack"></div><button class="btn btn-light" id="users-next" hidden>Next Accounts</button>`;
+      panel.innerHTML = `<div class="panel-heading"><div><h2>User Management</h2></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-light" id="admin-protection" type="button" aria-pressed="false">🔒 Admin Protection: Locked</button><button class="btn btn-light" id="users-refresh">Refresh Accounts</button></div></div><div class="account-filters" role="group" aria-label="Filter accounts"><button type="button" class="btn btn-primary" data-account-filter="all" aria-pressed="true">All Accounts</button><button type="button" class="btn btn-light" data-account-filter="website" aria-pressed="false">Website Accounts</button><button type="button" class="btn btn-light" data-account-filter="auth_only" aria-pressed="false">Mobile App Accounts</button></div><p id="users-feedback" role="status" aria-live="polite"></p><div id="users-list" class="form-stack"></div><button class="btn btn-light" id="users-next" hidden>Next Accounts</button>`;
       body.querySelector('.content-grid').after(panel);
       panel.classList.add('user-management-panel');
       const list = panel.querySelector('#users-list'), feedback = panel.querySelector('#users-feedback'), next = panel.querySelector('#users-next'), refresh = panel.querySelector('#users-refresh');
       let token = null, busy = false, unlockToken = '', unlockTimer;
+      let accountFilter = 'all';
+      const filterButtons = [...panel.querySelectorAll('[data-account-filter]')];
+      function applyAccountFilter(){
+        const rows = [...list.querySelectorAll('.admin-user-row')];
+        for(const item of list.children) item.hidden = accountFilter !== 'all' && item.dataset.accountType !== accountFilter;
+        const shown = rows.filter(row=>!row.hidden).length;
+        feedback.textContent = 'Showing '+shown+' of '+rows.length+' accounts on this page.' + (!shown && token ? ' More accounts may be available on the next page.' : '');
+        for(const button of filterButtons){const active=button.dataset.accountFilter===accountFilter;button.setAttribute('aria-pressed',String(active));button.classList.toggle('btn-primary',active);button.classList.toggle('btn-light',!active);}
+      }
+      for(const button of filterButtons) button.onclick=()=>{if(busy)return;accountFilter=button.dataset.accountFilter;applyAccountFilter();};
       const lockButton=panel.querySelector('#admin-protection');
       function paintLock(){lockButton.textContent=unlockToken?'🔓 Admin Protection: Unlocked':'🔒 Admin Protection: Locked';lockButton.setAttribute('aria-pressed',String(!!unlockToken));list.querySelectorAll('[data-admin-delete]').forEach(b=>b.disabled=!unlockToken);}
       lockButton.onclick=async()=>{
@@ -1239,7 +1249,7 @@ const rows = (d.hogs || []).map(h => {
           const data = await api('/api/admin/users' + (pageToken ? '?pageToken='+encodeURIComponent(pageToken) : ''));
           list.replaceChildren(); token = data.nextPageToken; next.hidden = !token;
           for (const account of data.users) {
-            const row = document.createElement('div'); row.className = 'admin-user-row';
+            const row = document.createElement('div'); row.className = 'admin-user-row'; row.dataset.accountType=account.accountType;
             const identity = document.createElement('strong'); identity.textContent = account.email || account.uid;
             const select = document.createElement('select'); select.setAttribute('aria-label','Role for '+identity.textContent);
             for (const value of ['Farm Worker','Farm Owner','Admin']) { const option = new Option(value,value); select.add(option); }
@@ -1260,12 +1270,19 @@ const rows = (d.hogs || []).map(h => {
               } finally {select.value=account.role; save.disabled=select.disabled=account.role==='Admin'; if(account.role==='Admin'){save.textContent='Protected Admin';remove.disabled=true;} busy=false; refresh.disabled=next.disabled=false;}
 
             };
-            const remove=document.createElement('button'); remove.className='btn btn-danger-outline'; remove.textContent='Delete Account'; if(account.role==='Admin' && account.uid!==currentUser.uid)remove.dataset.adminDelete='true'; remove.disabled=account.uid===currentUser.uid||(account.role==='Admin'&&!unlockToken);
-            remove.onclick=async()=>{if(busy)return; busy=true; try {const done=await adminActionDialog({title:'Delete account permanently',detail:identity.textContent+' — remove sign-in access, role, registered notification devices and active schedules. Historical records remain. Check for feeding in progress first.',action:'Delete account',pending:'Removing account…',run:async()=>{const result=await api('/api/admin/users/'+encodeURIComponent(account.uid),{method:'DELETE',headers:unlockToken?{'X-Admin-Deletion-Token':unlockToken}:{}});return result.message;}}); if(done)row.remove();}finally{busy=false;}};
-            row.append(identity,select,save,remove); list.append(row);
-            if(account.readOnlyFeatures?.length){const grants=document.createElement('div');grants.className='panel';grants.innerHTML='<strong>Additional read-only permissions</strong>';for(const feature of account.readOnlyFeatures.filter(f=>['anomaly','records'].includes(f))){const line=document.createElement('div');line.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px';const label=document.createElement('span');label.textContent=(account.email||account.uid)+' · '+pages[feature][0];const revoke=document.createElement('button');revoke.className='btn btn-danger-outline';revoke.textContent='Revoke access';revoke.onclick=async()=>{revoke.disabled=true;try{const done=await adminActionDialog({title:'Revoke read-only access',detail:label.textContent,action:'Revoke access',pending:'Saving…',branded:true,run:async()=>{const r=await api('/api/admin/access-requests/revoke',{method:'POST',body:JSON.stringify({uid:account.uid,feature})});return r.message;}});if(done)line.remove();}finally{revoke.disabled=false;}};line.append(label,revoke);grants.append(line);}list.append(grants);}
+            let grantsPanel=null; const remove=document.createElement('button'); remove.className='btn btn-danger-outline'; remove.textContent='Delete Account'; if(account.role==='Admin' && account.uid!==currentUser.uid)remove.dataset.adminDelete='true'; remove.disabled=account.uid===currentUser.uid||(account.role==='Admin'&&!unlockToken);
+            remove.onclick=async()=>{if(busy)return; busy=true; try {const done=await adminActionDialog({title:'Delete account permanently',detail:identity.textContent+' — remove sign-in access, role, registered notification devices and active schedules. Historical records remain. Check for feeding in progress first.',action:'Delete account',pending:'Removing account…',run:async()=>{const result=await api('/api/admin/users/'+encodeURIComponent(account.uid),{method:'DELETE',headers:unlockToken?{'X-Admin-Deletion-Token':unlockToken}:{}});return result.message;}}); if(done){row.remove();grantsPanel?.remove();applyAccountFilter();}}finally{busy=false;}};
+            if(account.accountType==='auth_only'){
+              const note=document.createElement('span'); note.className='account-type-note';
+              note.textContent='Mobile / Auth-only account';
+              note.title='No website role is registered. Website role management is unavailable.';
+              row.classList.add('auth-only-account');
+              row.append(identity,note,remove);
+            }else{row.append(identity,select,save,remove);}
+            list.append(row);
+            if(account.readOnlyFeatures?.length){const grants=document.createElement('div');grants.className='panel';grants.dataset.accountType=account.accountType;grantsPanel=grants;grants.innerHTML='<strong>Additional read-only permissions</strong>';for(const feature of account.readOnlyFeatures.filter(f=>['anomaly','records'].includes(f))){const line=document.createElement('div');line.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px';const label=document.createElement('span');label.textContent=(account.email||account.uid)+' · '+pages[feature][0];const revoke=document.createElement('button');revoke.className='btn btn-danger-outline';revoke.textContent='Revoke access';revoke.onclick=async()=>{revoke.disabled=true;try{const done=await adminActionDialog({title:'Revoke read-only access',detail:label.textContent,action:'Revoke access',pending:'Saving…',branded:true,run:async()=>{const r=await api('/api/admin/access-requests/revoke',{method:'POST',body:JSON.stringify({uid:account.uid,feature})});return r.message;}});if(done)line.remove();}finally{revoke.disabled=false;}};line.append(label,revoke);grants.append(line);}list.append(grants);}
           }
-          feedback.textContent = data.users.length ? 'Showing '+data.users.length+' accounts.' : 'No accounts found.';
+          applyAccountFilter();
         } catch(err) { feedback.textContent=err.message; }
         finally {busy=false; refresh.disabled=next.disabled=false;}
       }
